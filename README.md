@@ -3,12 +3,15 @@
 > **Part of the seat**, a collection of Hermes plugins that work together: watch, decide, act, prove, hand off. This one covers **act**: it checks the messages it recognizes against your rules. [See the whole collection](https://github.com/percyhendrux123-prog#the-seat-a-collection-of-hermes-plugins).
 
 **A deterministic gate for recognized outbound messaging calls in Hermes.**
-The agent drafts; Gatekeeper evaluates the owner's policy before dispatch. Hermes—not
-this plugin—performs any permitted send and owns the approval interface.
+
+- **What it does:** checks the outbound messages it recognizes against the owner's rules (consent, STOP, quiet hours, no double texts, approved wording) before they send. The agent drafts; Hermes, not this plugin, does any permitted send and owns the approval prompt.
+- **Why it matters:** a message to a person can't be taken back, so the rules run in code before the send instead of in the model's judgment.
+- **Install:** `hermes plugins install hermes-gatekeeper && hermes plugins enable hermes-gatekeeper` (official Hermes plugin catalog).
+- **Tests:** 439 pass with `pytest -q` (checked 2026-12-03 on Python 3.12). Not run against live messaging platforms.
 
 **Gatekeeper enforces rules the owner configures; not legal advice and not a compliance guarantee.**
 
-**Read "What it gates—and what it does not" before relying on it.** In a stock Hermes
+**Read "What it gates, and what it does not" before relying on it.** In a stock Hermes
 agent turn the model has no `send_message` tool, so the call this plugin practically
 sees is a literal `hermes send …` / `imsg send …` run through the `terminal` tool.
 Those are checked in full (suppression, consent, quiet hours, threading, wording).
@@ -36,7 +39,7 @@ Requires Hermes >=0.22.5, Python >=3.10 and Linux or macOS with timezone data.
 There are no third-party runtime dependencies or API keys. Restart/reload Hermes
 after changing settings; the policy is loaded at registration.
 
-## What it gates—and what it does not
+## What it gates, and what it does not
 
 Gatekeeper registers `pre_tool_call`, `post_tool_call`, `post_gateway_admission`
 and the local-owner `/gatekeeper` command. It registers no model tools, middleware,
