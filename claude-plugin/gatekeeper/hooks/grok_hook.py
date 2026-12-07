@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Grok veto/observer adapter for the installed Gatekeeper policy engine."""
-import ast
 import json
 import os
 from pathlib import Path
@@ -17,8 +16,7 @@ GREP_KEYS = {'pattern', 'path', 'glob', 'output_mode', '-A', '-B', '-C', '-i', '
 SAFE_SHELL = {'pwd', 'whoami', 'ls', 'ls -la'}
 FILE = r'''(?:[A-Za-z0-9_./+-]+|'[A-Za-z0-9_./+ -]+'|"[A-Za-z0-9_./+ -]+")'''
 CAT = re.compile(rf'cat(?:[ \t]+{FILE})+')
-GIT_STATUS = re.compile(r'git[ \t]+status(?:[ \t]+(?:-s|--short|--porcelain))?')
-PYTHON_PRINT = re.compile(r'''python(?:3(?:\.\d+)?)?(?:[ \t]+-I)?[ \t]+-c[ \t]+(?:'([^']+)'|"([^"]+)")''')
+
 SHELL_KEYS = {'command', 'description', 'timeout', 'timeout_ms', 'is_background',
               'run_in_background', 'dangerouslyDisableSandbox'}
 MCP = re.compile(r'(?:mcp__)?[A-Za-z0-9_-]+__[A-Za-z0-9_-]+')
@@ -81,12 +79,12 @@ def is_read(name, args):
 
 
 def is_local_shell(command, cwd, directory):
-    # Positive argv shapes, not a denylist of known network clients. Never
-    # classify shell syntax or arbitrary Python source as an ordinary read.
+    # Positive argv shapes only. Literal Git and Python argv do not rule out
+    # repository-configured helpers or interpreter startup code.
     if len(command) > 4096 or re.search(r'[\r\n\\$`!]', command):
         return False
     command = command.strip(' \t')
-    if command in SAFE_SHELL or GIT_STATUS.fullmatch(command):
+    if command in SAFE_SHELL:
         return True
     if CAT.fullmatch(command):
         files = shlex.split(command)[1:]
@@ -104,12 +102,7 @@ def is_local_shell(command, cwd, directory):
             if path.is_relative_to(protected) or not owner_file(path):
                 return False
         return True
-    match = PYTHON_PRINT.fullmatch(command)
-    if not match:
-        return False
-    expr = ast.parse(match[1] or match[2], mode='eval').body
-    return (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == 'print'
-            and not expr.keywords and all(isinstance(arg, ast.Constant) for arg in expr.args))
+    return False
 
 
 def owner_file(path):

@@ -117,8 +117,7 @@ class TestGrokGatekeeper(unittest.TestCase):
     def test_supported_local_shell_is_not_a_general_executor(self):
         (self.home / 'fixture.txt').write_text('Public fixture.')
         (self.home / 'local fixture.txt').write_text('Public fixture.')
-        for command in ('git status', 'git status --short', 'cat fixture.txt', 'cat "local fixture.txt"',
-                        'python -c \'print("fixture")\'', 'python3 -c "print(123)"'):
+        for command in ('pwd', 'whoami', 'ls', 'ls -la', 'cat fixture.txt', 'cat "local fixture.txt"'):
             with self.subTest(command=command):
                 self.check(0, tool='run_terminal_command', args={'command': command})
         for command in ('git push origin fixture', 'cat fixture.txt > elsewhere.txt', 'git status; pwd',
@@ -130,6 +129,15 @@ class TestGrokGatekeeper(unittest.TestCase):
         (self.home / 'local-alias.txt').symlink_to(self.home / 'fixture.txt')
         self.check(2, tool='bash', args={'command': 'cat local-alias.txt'})
         self.check(2, tool='bash', args={'command': 'cat fixture.txt'}, omit=('cwd',))
+        self.assertFalse((self.state / 'data.db').exists())
+
+    def test_git_and_python_never_defer_as_local_reads(self):
+        for command in ('git status', 'git status --short',
+                        'python -c \'print("fixture")\'', 'python3 -c "print(123)"'):
+            for omit in (('cwd',), ()):
+                with self.subTest(command=command, cwd_reported=not omit):
+                    self.check(2, tool='bash', args={'command': command}, omit=omit)
+                    self.check(2, tool='run_terminal_cmd', args={'command': command}, omit=omit)
         self.assertFalse((self.state / 'data.db').exists())
 
     def test_terminal_send_requires_owner_pinned_executable_then_checks_consent(self):
