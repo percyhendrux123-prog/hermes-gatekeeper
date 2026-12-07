@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "./grok_hook.py",
+            "command": "./grok_observe.py",
             "timeout": 12
           }
         ]
