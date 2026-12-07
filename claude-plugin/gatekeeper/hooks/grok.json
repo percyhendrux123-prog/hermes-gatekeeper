@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./grok_hook.py",
+            "timeout": 5,
+            "failClosed": true
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./grok_hook.py",
+            "timeout": 12
+          }
+        ]
+      }
+    ]
+  }
+}

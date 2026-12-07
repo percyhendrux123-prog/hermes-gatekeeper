@@ -156,3 +156,11 @@ Delete `~/.claude/gatekeeper/` if you no longer want the records. Opt-outs live 
 I designed it, set the rules for what it may do and refuse, and tested it on my own system. AI agents wrote the code under my spec and review. I read Python; I don't claim to write it by hand.
 
 Percy Keith, Deploy Axiom. MIT license.
+
+## Grok Build (Terminal UI)
+
+**On Grok:** Requires Python 3. Uses `$GROK_PLUGIN_DATA/gatekeeper` or owner-selected `GATEKEEPER_DIR`; use the bundled owner CLI with `GATEKEEPER_DIR` set to that same directory. Owner policy keeps `mcp__<server>__<tool>` names; native `<server>__<tool>` is normalized. Both policy holds and denials block. Unknown MCP tools, edits, and shell forms outside an exact harmless allowlist or supported literal sends are refused rather than treated as unrelated. A post event without an exact call ID and explicit untruncated, non-backgrounded success leaves the reservation pending. No network or transport sends occur inside the hook.
+
+`PreToolUse` → `PreToolUse` (no matcher); `PostToolUse` → `PostToolUse` (observation only).
+
+Use `grok inspect --json` with the plugin root to verify discovery and trust before relying on this port.

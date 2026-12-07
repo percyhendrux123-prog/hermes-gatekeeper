@@ -1,0 +1,12 @@
+{
+  "name": "axiom-gatekeeper",
+  "description": "Fail-closed consent and messaging checks for supported sends; holds are hard denials.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Deploy Axiom"
+  },
+  "homepage": "https://github.com/percyhendrux123-prog/hermes-gatekeeper",
+  "repository": "https://github.com/percyhendrux123-prog/hermes-gatekeeper",
+  "license": "MIT",
+  "hooks": "./hooks/grok.json"
+}
