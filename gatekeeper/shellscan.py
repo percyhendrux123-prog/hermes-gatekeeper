@@ -87,6 +87,11 @@ def _split_heredocs(command):
                 if probe == delim:
                     i += 1
                     break
+                closer = re.match(re.escape(delim) + r"(['\"`)].*)$", probe)
+                if closer:  # heredoc inside a quoted string: `ssh h 'python3 - <<EOF ... EOF'`
+                    out.append(closer.group(1))
+                    i += 1
+                    break
                 body.append(lines[i])
                 i += 1
             docs.append((line, "\n".join(body)))
@@ -276,6 +281,7 @@ def _owner_program(line):
     """
     m = _HEREDOC.search(line)
     head, tail = (line[:m.start()], line[m.end():]) if m else (line, "")
+    head = head[_open_quote_end(head):]  # inside `ssh h 'cmd <<EOF`: the owner is cmd
     try:
         segments = _segments(head)
         tail_segments = _segments(_HEREDOC.sub(" ", tail))
@@ -287,3 +293,21 @@ def _owner_program(line):
         if words:
             names.add(_base(words[0]))
     return names
+
+
+def _open_quote_end(text):
+    """Index just past a quote still open at the end of text (0 when all quotes close)."""
+    quote, start, i = None, 0, 0
+    while i < len(text):
+        c = text[i]
+        if quote is None:
+            if c == "\\":
+                i += 1
+            elif c in "'\"":
+                quote, start = c, i + 1
+        elif c == quote:
+            quote = None
+        elif c == "\\" and quote == '"':
+            i += 1
+        i += 1
+    return start if quote else 0

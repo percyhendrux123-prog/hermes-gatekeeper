@@ -124,6 +124,8 @@ def test_h86_text_that_only_mentions_a_send_is_not_a_send(command):
     "nice -n 10 hermes send --to sms:+1-555-0100 demo",
     "ssh mini 'python3 -' <<'EOF'\nimport subprocess\nsubprocess.run(['imsg','send','--to','+1-555-0100','--text','hi'])\nEOF",
     "ssh mini <<'EOF'\nimsg send --service sms --to +1-555-0100 --text hi\nEOF",
+    "ssh mini 'python3 - <<EOF\nimport subprocess\nsubprocess.run([\"imsg\",\"send\",\"--to\",\"+1-555-0100\",\"--text\",\"hi\"])\nEOF'",
+    "ssh mini 'cd /tmp; bash <<EOF\nimsg send --service sms --to +1-555-0100 --text hi\nEOF'",
 ])
 def test_h86_real_sends_in_any_position_still_fail_closed(command):
     from gatekeeper.classify import classify, Uninspectable
