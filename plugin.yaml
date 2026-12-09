@@ -2,7 +2,7 @@ name: hermes-gatekeeper
 title: Gatekeeper
 version: "0.1.0"
 description: "Deterministic owner-configured policy gates for recognized outbound messaging tool calls; other send-looking tools require owner approval."
-author: Percy Keith Stewart
+author: Deploy Axiom
 license: MIT
 requires_hermes: ">=0.22.5"
 api_version: 1

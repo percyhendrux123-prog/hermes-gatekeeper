@@ -35,7 +35,7 @@ def test_readme_disclosure_and_catalog_install_first():
     assert "post_gateway_admission" in readme
     assert "not currently registered" in readme
     assert "0.1.0" in (ROOT / "CHANGELOG.md").read_text()
-    assert "Percy Keith Stewart" in (ROOT / "LICENSE").read_text()
+    assert "Deploy Axiom" in (ROOT / "LICENSE").read_text()
 
 
 def test_python_310_syntax_and_runtime_no_transport_imports():

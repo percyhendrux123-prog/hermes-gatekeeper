@@ -5,7 +5,7 @@ repo: https://github.com/percyhendrux123-prog/hermes-gatekeeper
 sha: TBD
 subdir: ""
 version: "0.1.0"
-maintainer: Percy Keith Stewart
+maintainer: Deploy Axiom
 tier: community
 category: automation
 requires_hermes: ">=0.22.5"
