@@ -1,0 +1,313 @@
+"""Does a terminal command *run* a send, or only *mention* one? (H86)
+
+Gatekeeper used to treat any command whose text contained ``imsg send`` or
+``hermes send`` as a wrapped send and block it as uninspectable. Most of those
+were not sends at all: a ``grep "imsg send"``, a kanban comment quoting a send,
+a heredoc that writes a note to a file, ``imsg send --help``.
+
+This module answers one narrower question: is a send word sitting where the
+shell would execute it? It is conservative in the direction that matters:
+
+* A send in command position (first word of any simple command, after
+  variable assignments and wrapper programs) is an action.
+* A string handed to something that executes strings (``bash -c``, ``eval``,
+  ``ssh``, ``python -c``, ``osascript -e`` ...) is scanned as an action.
+* A heredoc fed to an interpreter (``bash <<EOF``, ``python3 - <<EOF``) is an
+  action if its body mentions a send at all; a heredoc fed to ``cat``/``tee``
+  (writing a file) is data.
+* Command substitution (``$(...)`` and backticks) executes, even inside double
+  quotes, and is scanned.
+* Anything this scanner cannot tokenize falls back to the old text match, so a
+  parse failure never turns a real send into a pass.
+
+Only a False answer changes behaviour (the command is not a send). A True
+answer hands the command to the strict classifier unchanged.
+"""
+from pathlib import PurePosixPath
+import re
+import shlex
+
+# Phrases that mean "this text talks about a send". Used only on strings that
+# will be executed by an interpreter we do not parse (python -c, heredoc to
+# python, osascript ...), where any mention is treated as an action.
+MENTION = re.compile(
+    r"(?<![\w-])(?:imsg|hermes(?:-agent)?|hermes_cli(?:\.main)?)(?:[ \t]+[^\s;&|]+){0,4}?[ \t]+send(?![\w-])"
+    r"|(?<![\w-])gws[ \t]+(?:[^\s;&|]+[ \t]+){0,3}?gmail[ \t]+(?:[^\s;&|]+[ \t]+){0,4}?"
+    r"(?:send(?![\w-])|\+(?:send|reply|reply-all|forward)(?![\w-]))")
+# Looser form for code we do not parse: subprocess.run(["imsg", "send", ...]).
+CODE_MENTION = re.compile(
+    r"\b(?:imsg|hermes(?:-agent)?|gws)\b[^\n]{0,160}?(?:\bsend\b(?!-)|\+(?:send|reply|reply-all|forward)\b)")
+# Code we do not parse (python -c, a heredoc to node ...) counts as a send only if it can
+# also start a program: a mention inside a regex, a test table or a print() is data.
+EXEC_PRIMITIVE = re.compile(
+    r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|Popen|check_output|check_call|"
+    r"pty\.spawn|child_process|execSync|spawnSync|exec\(|system\(|do shell script|Bun\.spawn|Deno\.Command)")
+
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
+# Programs that execute a string argument as shell code.
+SHELL_STRING_RUNNERS = {"eval", "ssh", "su", "watch", "script", "tmux", "screen", "parallel", "xargs",
+                        "find", "launchctl", "at", "batch", "crontab", "sudo", "doas", "flock"}
+# Programs that execute code we do not parse: any mention inside their args counts.
+CODE_RUNNERS = {"python", "python3", "node", "deno", "bun", "perl", "ruby", "osascript", "php", "lua",
+                "uv", "uvx", "pipx", "npx", "claude", "codex"}
+# Not here on purpose: hermes. Its non-send subcommands take prose (chat -q, kanban
+# comment) and a chat it starts runs under its own gated session.
+# Wrappers whose following words are the real command.
+WRAPPERS = {"env", "nice", "nohup", "time", "command", "exec", "builtin", "caffeinate", "stdbuf",
+            "timeout", "gtimeout", "chronic", "unbuffer", "devlock-run", "sudo", "doas"}
+_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# A remote/wrapped interpreter reading code from stdin: `ssh h 'python3 -'`, `ssh h node`, `sudo python3 -`.
+_REMOTE_CODE = re.compile(r"(?<![\w/.-])(?:python[\d.]*|node|perl|ruby|osascript|php|lua)(?:\s+-[A-Za-z]*)*\s*['\"]?(?=\s*(?:$|\d*[<>|;&]))")
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_OPS = set(";&|()<>")
+NOT_SENT_FLAGS = {"--dry-run", "--draft", "-h", "--help"}
+VALUE_OPTIONS = {"--to", "--cc", "--bcc", "--subject", "--body", "--from", "--message-id", "--format", "-a",
+                 "--attach", "--remove", "--sanitize", "--params", "--json", "--upload", "--upload-content-type",
+                 "--output", "-o", "--page-limit", "--page-delay"}
+
+
+def _base(word):
+    name = PurePosixPath(word).name
+    return re.sub(r"\d+(\.\d+)*$", "", name) if name.startswith("python") else name
+
+
+def _split_heredocs(command):
+    """Return (shell_text_without_bodies, [(owner_line, body), ...])."""
+    lines = command.split("\n")
+    out, docs, i = [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        pending = [(m.group(3), m.group(1) == "-") for m in _HEREDOC.finditer(line)]
+        i += 1
+        for delim, dash in pending:
+            body = []
+            while i < len(lines):
+                probe = lines[i].lstrip("\t") if dash else lines[i]
+                if probe == delim:
+                    i += 1
+                    break
+                closer = re.match(re.escape(delim) + r"(['\"`)].*)$", probe)
+                if closer:  # heredoc inside a quoted string: `ssh h 'python3 - <<EOF ... EOF'`
+                    out.append(closer.group(1))
+                    i += 1
+                    break
+                body.append(lines[i])
+                i += 1
+            docs.append((line, "\n".join(body)))
+    return "\n".join(out), docs
+
+
+def _substitutions(text):
+    """Contents of $( ... ) (balanced) and `...` anywhere, including inside double quotes."""
+    found, i = [], 0
+    while True:
+        start = text.find("$(", i)
+        if start < 0:
+            break
+        depth, j = 1, start + 2
+        while j < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[j], 0)
+            j += 1
+        found.append(text[start + 2:j - 1])
+        i = j
+    found.extend(re.findall(r"`([^`]*)`", text))
+    return found
+
+
+def _segments(text):
+    text = re.sub(r"(?<![\w.])\d+(?=>)", "", text)  # fd numbers: 2>&1, 1>/dev/null
+    lex = shlex.shlex(text.replace("\n", " ; "), posix=True, punctuation_chars=";&|()<>")
+    lex.whitespace_split = True
+    lex.commenters = "#"
+    tokens = list(lex)
+    segment, segments = [], []
+    for token in tokens:
+        if token and set(token) <= _OPS:
+            if segment:
+                segments.append(segment)
+            segment = []
+            # a redirection target is not a command
+            if set(token) <= set("<>"):
+                segment = ["__redirect__"]
+            continue
+        segment.append(token)
+    if segment:
+        segments.append(segment)
+    return [s[1:] if s and s[0] == "__redirect__" else s for s in segments]
+
+
+def _strip_prefix(words):
+    """Drop assignments and wrapper programs; return the words from the real program on."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if _ASSIGN.match(word):
+            i += 1
+            continue
+        if _base(word) in WRAPPERS and _base(word) not in {"sudo", "doas"}:
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or _ASSIGN.match(words[i])
+                                      or re.fullmatch(r"[0-9.]+[smhd]?", words[i])):
+                i += 1
+            continue
+        break
+    return words[i:]
+
+
+_SEND_VALUE_OPTIONS = {"--to", "-t", "--text", "--file", "-f", "--chat-id", "-s", "--subject", "--service",
+                       "-p", "--profile", "--chat", "--handle", "--attachment"}
+
+
+def _flag_present(rest, flags):
+    """A flag as its own word, not as the value of an option (`--text --help` is a message)."""
+    skip = False
+    for word in rest:
+        if skip:
+            skip = False
+        elif word in flags:
+            return True
+        elif word in _SEND_VALUE_OPTIONS:
+            skip = True
+    return False
+
+
+def _is_send_words(words):
+    if not words:
+        return False
+    program = _base(words[0])
+    rest = words[1:]
+    if program != "gws" and _flag_present(rest, {"-h", "--help", "--list", "-l"}):
+        return False  # `imsg send --help`, `hermes send --list`: never sends (gws handles its own flags)
+    if program == "imsg":
+        return rest[:1] == ["send"]
+    if program in {"hermes", "hermes-agent", "hermes_cli", "hermes_cli.main"}:
+        return "send" in rest[:4]
+    if program == "gws":
+        return gws_send_kind(words) is not None
+    if program.startswith("python") and rest[:2] == ["-m", "hermes_cli.main"]:
+        return "send" in rest[2:6]
+    return False
+
+
+def gws_send_kind(words):
+    """'helper' (+send/+reply/+reply-all/+forward), 'message' (users messages send),
+    'draft' (users drafts send), or None. Words start at the gws program."""
+    if not words or _base(words[0]) != "gws" or "gmail" not in words[1:3]:
+        return None
+    rest = words[words.index("gmail") + 1:]
+    head, skip = [], False
+    for w in rest:
+        if skip:
+            skip = False
+        elif w in NOT_SENT_FLAGS:
+            return None  # dry run, draft or help: nothing leaves the mailbox
+        elif w in VALUE_OPTIONS:
+            skip = True
+        elif not w.startswith("-"):
+            head.append(w)
+    head = head[:3]
+    if head[:1] and head[0] in {"+send", "+reply", "+reply-all", "+forward"}:
+        return "helper"
+    if head == ["users", "messages", "send"]:
+        return "message"
+    if head == ["users", "drafts", "send"]:
+        return "draft"
+    return None
+
+
+def executes_send(command, _depth=0):
+    """True when a send may run; False only when every send word is plainly data."""
+    if _depth > 6:
+        return True
+    flat = command.replace("\\\n", "").replace("\\", "").replace("'", "").replace('"', "")
+    if not (MENTION.search(flat) or CODE_MENTION.search(command)):
+        return False
+    text = command.replace("\\\n", "")
+    shell_text, docs = _split_heredocs(text)
+    for owner, body in docs:
+        owner_words = _owner_program(owner)
+        if owner_words & SHELLS:
+            if executes_send(body, _depth + 1):
+                return True
+        elif owner_words & SHELL_STRING_RUNNERS:
+            # `ssh host 'python3 -' <<EOF`: the body is code run remotely; use the code rule
+            if _REMOTE_CODE.search(_HEREDOC.sub(" ", owner)):
+                if CODE_MENTION.search(body) and EXEC_PRIMITIVE.search(body):
+                    return True
+            elif MENTION.search(body):
+                return True
+        elif owner_words & CODE_RUNNERS:
+            if CODE_MENTION.search(body) and EXEC_PRIMITIVE.search(body):
+                return True
+        # cat/tee/grep/... : the body is data
+    for inner in _substitutions(shell_text):
+        if executes_send(inner, _depth + 1):
+            return True
+    try:
+        segments = _segments(shell_text)
+    except ValueError:
+        return True  # cannot tokenize: keep the old text-match behaviour
+    for raw in segments:
+        words = _strip_prefix(raw)
+        if not words:
+            continue
+        if _is_send_words(words):
+            return True
+        program = _base(words[0])
+        args = words[1:]
+        if program in SHELLS:
+            if "-c" in args or any(a.startswith("-") and "c" in a[1:] and not a.startswith("--") for a in args):
+                if any(executes_send(a, _depth + 1) for a in args if not a.startswith("-")):
+                    return True
+            elif args and not args[0].startswith("-") and MENTION.search(" ".join(args)):
+                return True
+        elif program in SHELL_STRING_RUNNERS:
+            if any(_is_send_words(args[k:]) for k in range(len(args))):
+                return True
+            if any(executes_send(a, _depth + 1) for a in args if " " in a or "\n" in a):
+                return True
+        elif program in CODE_RUNNERS:
+            if any(CODE_MENTION.search(a) and EXEC_PRIMITIVE.search(a) for a in args):
+                return True
+    return False
+
+
+def _owner_program(line):
+    """Base names of the program that reads the heredoc, plus anything it is piped into.
+
+    Only the simple command holding ``<<`` (and what follows it) counts: in
+    ``f=$(grep .. | xargs ls); python3 - "$f" <<EOF`` the body goes to python3, not xargs.
+    """
+    m = _HEREDOC.search(line)
+    head, tail = (line[:m.start()], line[m.end():]) if m else (line, "")
+    head = head[_open_quote_end(head):]  # inside `ssh h 'cmd <<EOF`: the owner is cmd
+    try:
+        segments = _segments(head)
+        tail_segments = _segments(_HEREDOC.sub(" ", tail))
+    except ValueError:
+        return SHELLS  # unknown owner: scan the body as shell
+    names = set()
+    for raw in segments[-1:] + tail_segments:
+        words = _strip_prefix(raw)
+        if words:
+            names.add(_base(words[0]))
+    return names
+
+
+def _open_quote_end(text):
+    """Index just past a quote still open at the end of text (0 when all quotes close)."""
+    quote, start, i = None, 0, 0
+    while i < len(text):
+        c = text[i]
+        if quote is None:
+            if c == "\\":
+                i += 1
+            elif c in "'\"":
+                quote, start = c, i + 1
+        elif c == quote:
+            quote = None
+        elif c == "\\" and quote == '"':
+            i += 1
+        i += 1
+    return start if quote else 0

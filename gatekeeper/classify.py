@@ -1,10 +1,16 @@
 """A deliberately bounded classifier, not a shell parser or an egress firewall."""
+import base64
 from dataclasses import dataclass
+from email import policy as email_policy
+from email.parser import BytesParser
+from email.utils import getaddresses
+import json
 from pathlib import PurePosixPath
 import re
 import shlex
 
 from .consent import channel_id
+from .shellscan import MENTION, executes_send, gws_send_kind
 from .storage import canonical_recipient
 
 
@@ -81,22 +87,131 @@ def _locate_send(tokens):
     return None
 
 
+_GWS_HELPER_OPTS = {"--to", "--cc", "--bcc", "--subject", "--body", "--from", "--message-id", "--format",
+                    "-a", "--attach", "--remove", "--sanitize"}
+_GWS_HELPER_FLAGS = {"--html", "--no-original-attachments"}
+
+
+def _addresses(values):
+    out = []
+    for _name, addr in getaddresses([v for v in values if v]):
+        addr = addr.strip().lower()
+        if not re.fullmatch(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+", addr):
+            raise ValueError("unparseable email recipient")
+        out.append(addr)
+    if not out:
+        raise ValueError("email send without a visible recipient")
+    return out
+
+
+def _quote_aware_unsafe(command):
+    """Expansion outside single quotes, or globbing/brace/tilde outside any quotes."""
+    single = double = False
+    for i, c in enumerate(command):
+        if c == "'" and not double:
+            single = not single
+        elif c == '"' and not single:
+            double = not double
+        elif not single and c in "$`":
+            return True
+        elif not single and not double and c in "*?[]{}~\n\r":
+            return True
+    return False
+
+
+def gws(command, tokens):
+    """``gws gmail`` sends (H86). Recipients must be literal and visible, else uninspectable.
+
+    +send/+forward: --to/--cc/--bcc literals. users messages send: a literal --json body
+    whose ``raw`` is the RFC 822 message; recipients from its To/Cc/Bcc headers.
+    +reply/+reply-all (recipients implied by the thread), users drafts send (body not
+    visible), --upload files and any shell wrapping are refused as uninspectable.
+    """
+    kind = gws_send_kind(tokens)
+    if kind is None:
+        return []
+    lex = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=";&|()<>")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if any(t and set(t) <= set(";&|()<>") for t in lex) or _quote_aware_unsafe(command):
+        raise ValueError("complex or expansion-bearing gws send")
+    if PurePosixPath(tokens[0]).name != "gws" or tokens[1] != "gmail":
+        raise ValueError("wrapped gws send")
+    rest = tokens[2:]
+    if kind == "draft":
+        raise ValueError("draft send: recipients and body not visible")
+    if kind == "helper":
+        verb, options = rest[0], {}
+        values = iter(rest[1:])
+        for token in values:
+            if token in _GWS_HELPER_FLAGS:
+                continue
+            if token not in _GWS_HELPER_OPTS:
+                raise ValueError("unsupported gws option")
+            value = next(values)
+            options.setdefault(token, []).append(value)
+        if verb in {"+reply", "+reply-all"}:
+            raise ValueError("reply recipients come from the thread and are not visible")
+        recipients = _addresses(options.get("--to", []) + options.get("--cc", []) + options.get("--bcc", []))
+        body = (options.get("--body") or [""])[-1]
+        if verb == "+send" and not body.strip():
+            raise ValueError("literal body required")
+        message = body if body.strip() else "[forwarded message]"
+    else:
+        options = {}
+        values = iter(rest[3:])
+        for token in values:
+            if token in {"--params", "--json", "--format"}:
+                if token in options:
+                    raise ValueError("duplicate option")
+                options[token] = next(values)
+            else:
+                raise ValueError("unsupported gws option")  # --upload and friends: file not inspected
+        payload = json.loads(options["--json"])
+        raw = payload["raw"]
+        if not isinstance(raw, str):
+            raise ValueError("raw message required")
+        parsed = BytesParser(policy=email_policy.default).parsebytes(
+            base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+        recipients = _addresses([str(parsed.get(h, "")) for h in ("To", "Cc", "Bcc")])
+        part = parsed.get_body(preferencelist=("plain", "html"))
+        message = part.get_content() if part is not None else ""
+        if not message.strip():
+            raise ValueError("literal body required")
+    message.encode("utf-8")
+    return [Send("email", canonical_recipient(r), "", message) for r in dict.fromkeys(recipients)]
+
+
 def terminal(args):
     command = args.get("command")
     if not isinstance(command, str):
         raise ValueError("invalid terminal input")
+    try:
+        if not executes_send(command):
+            return []  # H86: send words only as data (grep, quoted text, a heredoc to a file)
+    except RecursionError:
+        pass
     normalized = command.replace("\\\n", "")
     stripped = normalized.replace("'", "").replace('"', "")
     raw_match = re.search(r"\b(?:imsg|hermes)\s+send\b", stripped)
+    gws_mentioned = bool(re.search(r"\bgws\b", stripped)) and bool(MENTION.search(stripped))
     try:
         tokens = shlex.split(normalized)
     except ValueError:
+        if gws_mentioned:
+            raise ValueError("invalid recognized command")
         if raw_match or re.search(r"\b(?:imsg|hermes(?:-agent)?|hermes_cli(?:\.main)?)\b.*\bsend\b", stripped, re.S):
             raise ValueError("invalid recognized command")
         return []
+    if tokens and gws_send_kind(tokens):
+        return gws(normalized, tokens)
+    if gws_mentioned and not _locate_send(tokens) and not raw_match:
+        raise ValueError("wrapped gws send")  # cd && gws ..., heredoc script, $(...)
     located = _locate_send(tokens)
     if located is None and not raw_match:
-        return []
+        # executes_send() already found a send in an executed position (a heredoc to an
+        # interpreter, $(...), xargs, ...) that the literal parser cannot read.
+        raise ValueError("send in a wrapped or code position")
     lex = shlex.shlex(normalized, posix=True, punctuation_chars=";&|()<>")
     lex.whitespace_split = True
     lex.commenters = ""
