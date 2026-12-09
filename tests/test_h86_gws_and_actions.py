@@ -103,6 +103,8 @@ def test_h86_gws_send_without_consent_blocks(service):
     "git commit -m \"$(cat <<'EOF'\ndocs: imsg send example\nEOF\n)\"",
     "sed -n '1,40p' a813_followup_send.sh; grep -c 'gws gmail users messages send' log.txt",
     "# imsg send --to +1-555-0100 --text hi\nls",
+    # ssh to a remote python reading code from stdin: code rule (mention + exec primitive)
+    "ssh -o BatchMode=yes mini 'python3 -' <<'EOF'\nimport re\nfor m in re.finditer(r'(imsg send|osascript)', t): print(m)\nEOF",
 ])
 def test_h86_text_that_only_mentions_a_send_is_not_a_send(command):
     from gatekeeper.classify import classify
@@ -118,6 +120,8 @@ def test_h86_text_that_only_mentions_a_send_is_not_a_send(command):
     "echo \"$(imsg send --service sms --to +1-555-0100 --text hi)\"",
     "printf 1 | xargs -I{} imsg send --service sms --to +1-555-0100 --text {}",
     "nice -n 10 hermes send --to sms:+1-555-0100 demo",
+    "ssh mini 'python3 -' <<'EOF'\nimport subprocess\nsubprocess.run(['imsg','send','--to','+1-555-0100','--text','hi'])\nEOF",
+    "ssh mini <<'EOF'\nimsg send --service sms --to +1-555-0100 --text hi\nEOF",
 ])
 def test_h86_real_sends_in_any_position_still_fail_closed(command):
     from gatekeeper.classify import classify, Uninspectable

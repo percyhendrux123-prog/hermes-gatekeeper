@@ -56,6 +56,8 @@ CODE_RUNNERS = {"python", "python3", "node", "deno", "bun", "perl", "ruby", "osa
 WRAPPERS = {"env", "nice", "nohup", "time", "command", "exec", "builtin", "caffeinate", "stdbuf",
             "timeout", "gtimeout", "chronic", "unbuffer", "devlock-run", "sudo", "doas"}
 _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# A remote/wrapped interpreter reading code from stdin: `ssh h 'python3 -'`, `ssh h node`, `sudo python3 -`.
+_REMOTE_CODE = re.compile(r"(?<![\w/.-])(?:python[\d.]*|node|perl|ruby|osascript|php|lua)(?:\s+-[A-Za-z]*)*\s*['\"]?(?=\s*(?:$|\d*[<>|;&]))")
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 _OPS = set(";&|()<>")
 NOT_SENT_FLAGS = {"--dry-run", "--draft", "-h", "--help"}
@@ -224,7 +226,11 @@ def executes_send(command, _depth=0):
             if executes_send(body, _depth + 1):
                 return True
         elif owner_words & SHELL_STRING_RUNNERS:
-            if MENTION.search(body):
+            # `ssh host 'python3 -' <<EOF`: the body is code run remotely; use the code rule
+            if _REMOTE_CODE.search(_HEREDOC.sub(" ", owner)):
+                if CODE_MENTION.search(body) and EXEC_PRIMITIVE.search(body):
+                    return True
+            elif MENTION.search(body):
                 return True
         elif owner_words & CODE_RUNNERS:
             if CODE_MENTION.search(body) and EXEC_PRIMITIVE.search(body):
