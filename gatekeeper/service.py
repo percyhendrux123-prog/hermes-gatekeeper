@@ -81,6 +81,26 @@ class Gatekeeper:
         return {"action": "approve", "message": escalate.reason(tool_name, label), "rule_key": "gatekeeper:" + key}
 
     def before(self, tool_name="", args=None, **kwargs):
+        result = self.decide(tool_name, args, **kwargs)
+        if result is None or getattr(self.settings, "mode", "enforce") != "log":
+            return result
+        self.shadow(tool_name, result)
+        return None
+
+    def shadow(self, tool_name, result):
+        """Log mode: record the would-be directive (rule names and tool name only, no args)."""
+        try:
+            from plugins.plugin_storage import plugin_data_dir
+            path = plugin_data_dir("hermes-gatekeeper") / "shadow.jsonl"
+            line = json.dumps({"ts": self.now().isoformat(), "tool": escalate.safe_name(tool_name),
+                               "would": result.get("action"), "reason": result.get("message", "")[:300]},
+                              sort_keys=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except Exception:
+            logger.warning("Gatekeeper log mode could not write shadow.jsonl; ledger row still stands.")
+
+    def decide(self, tool_name="", args=None, **kwargs):
         try:
             sends = classify(tool_name, args)
         except Uninspectable:

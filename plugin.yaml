@@ -52,3 +52,7 @@ config_schema:
     type: list
     default: []
     description: "Exact tool names the owner trusts; never escalated by the unrecognized-send check. Has no effect on send_message or terminal, which are always evaluated."
+  mode:
+    type: str
+    default: "enforce"
+    description: "enforce (default) returns block/approve directives. log evaluates every call the same way, writes the decision to the ledger and to shadow.jsonl in the plugin data dir, and lets the call proceed. Use log only to measure would-blocks before enforcing."

@@ -18,6 +18,7 @@ class Settings:
     escalate_unrecognized_sends: bool = True
     extra_send_tool_patterns: tuple = ()
     allow_tools: tuple = ()
+    mode: str = "enforce"
 
     @classmethod
     def parse(cls, data):
@@ -28,6 +29,8 @@ class Settings:
             raise ValueError("require_consent must be bool")
         if type(result.min_gap_seconds) is not int or not 0 <= result.min_gap_seconds <= 2678400:
             raise ValueError("invalid minimum gap")
+        if result.mode not in ("enforce", "log"):
+            raise ValueError("mode must be enforce or log")
         if type(result.escalate_unrecognized_sends) is not bool:
             raise ValueError("escalate_unrecognized_sends must be bool")
         for values in (result.extra_send_tool_patterns, result.allow_tools):
