@@ -269,13 +269,20 @@ def executes_send(command, _depth=0):
 
 
 def _owner_program(line):
-    """Base names of every program on the heredoc's owning line (cheap, conservative)."""
+    """Base names of the program that reads the heredoc, plus anything it is piped into.
+
+    Only the simple command holding ``<<`` (and what follows it) counts: in
+    ``f=$(grep .. | xargs ls); python3 - "$f" <<EOF`` the body goes to python3, not xargs.
+    """
+    m = _HEREDOC.search(line)
+    head, tail = (line[:m.start()], line[m.end():]) if m else (line, "")
     try:
-        segments = _segments(_HEREDOC.sub(" ", line))
+        segments = _segments(head)
+        tail_segments = _segments(_HEREDOC.sub(" ", tail))
     except ValueError:
         return SHELLS  # unknown owner: scan the body as shell
     names = set()
-    for raw in segments:
+    for raw in segments[-1:] + tail_segments:
         words = _strip_prefix(raw)
         if words:
             names.add(_base(words[0]))

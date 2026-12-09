@@ -105,6 +105,8 @@ def test_h86_gws_send_without_consent_blocks(service):
     "# imsg send --to +1-555-0100 --text hi\nls",
     # ssh to a remote python reading code from stdin: code rule (mention + exec primitive)
     "ssh -o BatchMode=yes mini 'python3 -' <<'EOF'\nimport re\nfor m in re.finditer(r'(imsg send|osascript)', t): print(m)\nEOF",
+    # the heredoc belongs to python3, not to the xargs earlier on the line
+    "ssh mini 'f=$(grep -rl x s | xargs ls -t | head -1); python3 - \"$f\" <<EOF\nimport re\nre.findall(r\"imsg send\", t)\nEOF'",
 ])
 def test_h86_text_that_only_mentions_a_send_is_not_a_send(command):
     from gatekeeper.classify import classify
