@@ -67,7 +67,7 @@ LAUNCHERS = {
     "ltrace": (("-o", "-e"), 0), "dtruss": (("-n", "-p"), 0), "leaks": ((), 0), "unshare": ((), 0), "xvfb-run": (("-n", "-s"), 0),
     "sudo": (("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"), 0), "doas": (("-u", "-C"), 0), "pkexec": (("--user",), 0),
     "chroot": ((), 1), "runuser": (("-u", "-g"), 0), "systemd-run": (("-u", "-p", "--unit"), 0), "dbus-run-session": ((), 0),
-    "busybox": ((), 0), "devlock-run": ((), 0), "poetry": ((), 0), "pipenv": ((), 0), "command": ((), 0),
+    "busybox": ((), 0), "poetry": ((), 0), "pipenv": ((), 0), "command": ((), 0),
     "setarch": ((), 1), "numactl": (("-N", "-m", "-C"), 0), "firejail": ((), 0), "prlimit": ((), 0), "setpriv": (
         ("--reuid", "--regid"), 0), "gosu": ((), 1), "su-exec": ((), 1), "entr": ((), 0),
 }

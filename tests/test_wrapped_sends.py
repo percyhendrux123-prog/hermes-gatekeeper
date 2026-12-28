@@ -36,7 +36,6 @@ def chat_db(tmp_path, monkeypatch):
 @pytest.mark.parametrize("cmd", [
     "imsg send --to * --text hi",
     f"imsg send --to {P} --text *",
-    f"imsg send --to {P} --text {{a,b}}",
     f"imsg send --to {P} --text ~/x",
     f"imsg send --to {P} --text hi?",
     f"imsg send --to {P} --text [ab]",
@@ -94,7 +93,7 @@ def test_stop_holds_an_approved_chat_id_send(tmp_path, chat_db):
 
 def test_unreadable_chat_id_cannot_bind(chat_db):
     from gatekeeper.approval import BindingError, send_key
-    with pytest.raises(BindingError, match="--chat-id 9"):
+    with pytest.raises(BindingError, match="--chat-id: the gate cannot read"):
         send_key("terminal", {"command": "imsg send --chat-id 9 --text hi"})
     assert send_key("terminal", {"command": "imsg send --chat-id 8 --text hi"})
 

@@ -46,6 +46,8 @@ _MEDIA = re.compile(r"MEDIA:", re.I)
 _KNOWN_LONG = {"--body", "--text", "--to", "--cc", "--bcc", "--subject", "--from", "--chat-id", "--service",
                "--format", "--json", "--profile", "--quiet", "--html", "--thread-id", "--message-id"}
 MAX_FILE = 4 * 1024 * 1024
+MAX_COMMAND = 20_000
+MAX_SCAN = 1024 * 1024  # text searched for numbers and addresses
 
 
 class BindingError(ValueError):
@@ -117,10 +119,10 @@ def body_files(command, cwd=None):
     m = re.search(r"[*?\[\]{}~!]", unquoted)
     if m:
         raise BindingError(f"unquoted '{m.group(0)}' expands in the shell and cannot bind; quote the value")
-    # a --chat-id binds only when the gate can read who is in that chat (STOP check)
-    for cid in chat_ids(unsingle):
-        if not chat_handles(cid):
-            raise BindingError(f"--chat-id {cid}: the gate cannot read who is in that chat; use --to <number or email>")
+    # a chat binds only when the gate can read who is in it (STOP check)
+    for words in executed_sends(command)[0]:
+        for kind, value in named_chats(words):
+            chat_members(kind, value)
     if re.search(r"[\"']raw[\"']\s*:", command) and _decode_raws(command) is None:
         raise BindingError("a raw (base64) gws message body the gate cannot decode cannot be checked; "
                            "use gws gmail +send --to ...")
@@ -203,23 +205,44 @@ def _payload(tool_name, args, depth=0):
         if not isinstance(args, dict) or not isinstance(args.get("command"), str):
             raise BindingError("terminal call without a command string")
         command = args["command"]
-        plain_send(command)
+        if len(command) > MAX_COMMAND:
+            raise BindingError(f"the command is over {MAX_COMMAND} characters; put the message in a file")
+        one_command(command)
+        if len(plain_send(command)) != 1:
+            raise BindingError("an approval covers exactly one send")
         # every argument that can change what runs is bound (all but the timeout)
         extra = {k: v for k, v in args.items() if k not in {"command", "workdir"} | _VOLATILE_TERMINAL_ARGS}
         return ["terminal", command, str(args.get("workdir") or ""), body_files(command), extra]
     if name in _BATCH:
-        # a batch binds each entry by the same rules as a direct call
-        field, name_key, args_key = _BATCH[name]
-        calls = args.get(field) if isinstance(args, dict) else None
-        if not isinstance(calls, list):
-            raise BindingError("batch without a call list")
-        return [name, [_payload(c.get(name_key), c.get(args_key), depth + 1) if isinstance(c, dict)
-                       else _fail("invalid batch entry") for c in calls]]
+        raise BindingError("an approval covers one send; make the call on its own, not in a batch")
     return [name, args]
 
 
-def _fail(why):
-    raise BindingError(why)
+def one_command(command):
+    """An approval covers one plain command: nothing before it that could swap a file, nothing after it,
+    no loop, no pipe."""
+    command = command.strip()
+    for inner in _substitutions(command):
+        if _SUB_CAT.match(inner):
+            command = command.replace("$(" + inner + ")", "BODY", 1)
+    unquoted, _ = _scan_quotes(command)
+    if re.search(r"[;&|<>(){}\n#]", unquoted):
+        raise BindingError("the send must be the whole command: no other command, loop, pipe or redirect with it")
+
+
+def exact(tool_name, args):
+    """What the approver has to read, as text: the command, or target and message for a send tool."""
+    if tool_name.rsplit(".", 1)[-1] == "terminal":
+        return str(args.get("command") or "").strip()
+    return f"{args.get('target')}\n{args.get('message')}".strip()
+
+
+def covered(tool_name, args):
+    """(sha256 of that text, {file: sha256}) as front-desk puts them in the signed verdict."""
+    files = {}
+    if tool_name.rsplit(".", 1)[-1] == "terminal":
+        files = {written.lstrip("@"): digest for written, digest in body_files(args["command"])}
+    return hashlib.sha256(exact(tool_name, args).encode("utf-8")).hexdigest(), files
 
 
 def send_key(tool_name, args, cwd=None):
@@ -250,7 +273,7 @@ _HERMES_FLAGS = {"-q", "--quiet", "--json"}
 _UNSAFE_UNQUOTED = set(";&|<>(){}\n#")
 
 
-_OWNER_SUFFIX = re.compile(r"(?:\s+2>&1)?(?:\s*\|\s*(?:tail|head)(?:\s+-n)?(?:\s+-?\d+)?)?\s*$")
+_OWNER_SUFFIX = re.compile(r"(?<!\s)(?:\s{1,8}2>&1)?(?:\s{0,8}\|\s{0,8}(?:tail|head)(?:\s{1,8}-n)?(?:\s{1,8}-?\d{1,9})?)?\s{0,8}\Z")
 
 
 def _owner_send_target(command):
@@ -258,6 +281,8 @@ def _owner_send_target(command):
     Allow-list: no operators, compound words, substitutions, variables or extra
     commands; only known flags; exactly one recipient flag. Two harmless shapes are allowed: a
     body read as "$(cat /abs/file)" and a trailing `2>&1 | tail -N` (output trimming)."""
+    if len(command) > MAX_COMMAND:
+        return None
     command = _OWNER_SUFFIX.sub("", command.strip(), count=1)
     for inner in _substitutions(command):
         if _SUB_CAT.match(inner):
@@ -373,11 +398,12 @@ def handles(tool_name, args):
         rest, found = words[1:], []
         for i, w in enumerate(rest):
             flag, eq, inline = w.partition("=")
+            if flag.startswith("--chat"):
+                continue
             if flag in _TARGET_FLAGS or (flag.startswith("--") and len(flag) > 2 and "--to".startswith(flag)):
                 found.append(inline if eq else rest[i + 1] if i + 1 < len(rest) else "")
-        for cid in chat_ids(shlex.join(words)):
-            members = chat_handles(cid)
-            found.extend(m for m in members if is_address(m)) if any(is_address(m) for m in members) else found.append("chat:" + cid)
+        for kind, value in named_chats(words):
+            found.extend(chat_members(kind, value))
         if _base(words[0]) == "gws":
             kind = gws_send_kind(words)
             if kind == "draft" or any(w in {"+reply", "+reply-all"} for w in words):
@@ -438,9 +464,10 @@ def recipients(tool_name, args):
                 value = inline if eq else (rest[i + 1] if i + 1 < len(rest) else "")
                 if value:
                     out.extend(recipient_forms(value))
-    for cid in chat_ids(command):
-        for handle in chat_handles(cid):  # STOP applies to everyone in a --chat-id chat
-            out.extend(recipient_forms(handle))
+    for words in sends:
+        for kind, value in named_chats(words):  # STOP applies to everyone in the chat
+            for member in chat_members(kind, value):
+                out.extend(recipient_forms(member))
     if sends:
         # also every email and phone-like token anywhere in the command and its bound
         # files ("Bob <a@b.co>", --to=..., JSON bcc, whatsapp JIDs, fullwidth digits), so STOP holds
@@ -450,8 +477,8 @@ def recipients(tool_name, args):
             for written, _ in body_files(command):
                 with open(written.lstrip("@"), "rb") as fh:
                     texts.append(fh.read(MAX_FILE).decode("utf-8", "replace"))
-        except Exception:
-            pass
+        except (OSError, BindingError):
+            raise BindingError("a file of the send can't be read") from None
         for text in texts:
             out.extend(contact_tokens(text))
     seen, uniq = set(), []
@@ -465,20 +492,33 @@ def recipients(tool_name, args):
 CHAT_DB = os.environ.get("GATEKEEPER_CHAT_DB") or os.path.expanduser("~/Library/Messages/chat.db")
 
 
-def chat_ids(command):
-    """Every --chat-id value in a command line (both `--chat-id N` and `--chat-id=N`)."""
-    return re.findall(r"--chat-id(?:=|\s+)['\"]?(\d+)", str(command or ""))
+def named_chats(words):
+    """[(kind, value)] for every option of one send that names a chat: id, guid or identifier. The words
+    are the ones the shell makes, so quotes inside an option change nothing."""
+    out = []
+    for i, w in enumerate(words):
+        flag, eq, inline = w.partition("=")
+        if flag.startswith("--chat"):
+            kind = next((k for k in ("id", "guid", "identifier") if flag == "--chat-" + k), "unknown")
+            out.append((kind, inline if eq else words[i + 1] if i + 1 < len(words) else ""))
+    return out
 
 
-def chat_handles(chat_id, db=None):
-    """Handles (numbers/emails) in Messages chat `chat_id`, read-only; [] when it can't be read."""
+def chat_handles(value, db=None, kind="id"):
+    """Numbers and emails in one Messages chat, read-only; [] when it can't be read or isn't found."""
     import sqlite3
+    column = {"id": "ROWID", "guid": "guid", "identifier": "chat_identifier"}.get(kind)
+    if column is None or not str(value):
+        return []
     try:
         con = sqlite3.connect(f"file:{db or CHAT_DB}?mode=ro", uri=True, timeout=3)
         try:
-            rows = con.execute("SELECT h.id FROM chat_handle_join j JOIN handle h ON h.ROWID=j.handle_id "
-                               "WHERE j.chat_id=?", (int(chat_id),)).fetchall()
-            rows += con.execute("SELECT chat_identifier FROM chat WHERE ROWID=?", (int(chat_id),)).fetchall()
+            chats = con.execute(f"SELECT ROWID, chat_identifier FROM chat WHERE {column}=?",
+                                (int(value) if kind == "id" else str(value),)).fetchall()
+            rows = [(c[1],) for c in chats]
+            for chat in chats:
+                rows += con.execute("SELECT h.id FROM chat_handle_join j JOIN handle h ON h.ROWID=j.handle_id "
+                                    "WHERE j.chat_id=?", (chat[0],)).fetchall()
         finally:
             con.close()
     except Exception:
@@ -486,8 +526,20 @@ def chat_handles(chat_id, db=None):
     return sorted({str(r[0]) for r in rows if r and r[0]})
 
 
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-_PHONE = re.compile(r"\+?\d[\d\s()._/-]{8,}\d")
+def chat_members(kind, value):
+    """Everyone in a chat a send names, as numbers and emails. BindingError when nobody can be read."""
+    members = [m for m in chat_handles(value, kind=kind) if is_address(m)]
+    direct = re.sub(r"^(?:iMessage|SMS|RCS|any);-;", "", str(value), flags=re.I)
+    if kind != "id" and is_address(direct):
+        members.append(direct)
+    if not members:
+        raise BindingError(f"--chat-{kind}: the gate cannot read who is in that chat; use --to <number or email>")
+    return sorted(set(members))
+
+
+# Bounded and anchored, so a long run of letters, digits or blanks is read once.
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8}")
+_PHONE = re.compile(r"(?<!\d)\+?\d(?:[\s()._/-]{0,4}\d){9,14}(?!\d)")
 
 
 def _ascii_digits(text):
@@ -499,7 +551,9 @@ def _ascii_digits(text):
 
 def contact_tokens(text):
     """Every recipient form of each email and phone-like token in free text."""
-    text = _ascii_digits(text or "")
+    text = _ascii_digits(str(text or ""))
+    if len(text) > MAX_SCAN:
+        raise BindingError("a message file is too long to check for numbers and addresses")
     raw = _decode_raws(text)
     if raw:
         text += "\n" + raw  # To/Cc/Bcc inside a base64 gmail raw message
@@ -592,7 +646,7 @@ def _signed(row, key):
     return isinstance(sig, str) and key is not None and hmac.compare_digest(sig, signature(row, key))
 
 
-def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=None, sign_key=None):
+def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=None, sign_key=None, covers=None):
     """Ask ids with a live, signed approve for this send_key, oldest first (pure read).
 
     Only signed rows count, and the binding to the send comes from the signed verdict's own
@@ -619,6 +673,8 @@ def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=No
             continue  # only the approver profile's verdicts on send asks count
         if marker not in [str(k) for k in verdict.get("send_keys") or []]:
             continue
+        if covers is not None and (verdict.get("command_sha256"), verdict.get("files")) != tuple(covers):
+            continue  # the approver read something else, whatever the title said
         if verdict.get("verdict") == "approve":
             if any(k.endswith("_item") and v for k, v in verdict.items()):
                 continue  # an item on the owner's own list (``owner_item``) needs his answer
@@ -643,13 +699,31 @@ def find_approval(ledger_path, key, **kw):
     return hits[0] if hits else None
 
 
-def ask_hint(key, rule, command=""):
-    # The approver must see what the key covers, so the exact call goes in the preview.
-    how = (f"write the exact command (and its body) to a preview file, then run {command} --class send "
+def use_once(ledger_path, ask_id):
+    """Spend an approval for every profile that reads this ledger. False when it is spent already."""
+    folder = Path(_expand(str(ledger_path)) + ".used")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ask_id):
+        return False
+    try:
+        os.close(os.open(folder / ask_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+    except FileExistsError:
+        return False
+    return True
+
+
+def is_used(ledger_path, ask_id):
+    return os.path.lexists(Path(_expand(str(ledger_path)) + ".used") / ask_id)
+
+
+def ask_hint(key, rule, command="", tool="terminal"):
+    # The approver reads the preview, and the approval counts only for exactly that text.
+    what = "command" if tool == "terminal" else "target, a new line and the message"
+    how = (f"write the exact {what}, and nothing else, to a preview file, then run {command} --class send "
            f"--target '<who>' --title '<what and why>' --evidence 'send_key:{key}' --preview-file <that file>"
            if command else
-           f"call front_desk_escalate with kind approval_ask, class send, target, title, the exact command (and its "
-           f"body) as preview, and evidence send_key:{key}")
+           f"call front_desk_escalate with kind approval_ask, class send, target, title, the exact {what} and nothing "
+           f"else as preview, and evidence send_key:{key}")
     return (f"Gatekeeper: {rule}. Send blocked. To send it anyway, ask the approver: {how}. Park your card on the ASK "
             f"id, and after the approve verdict run the identical command once. "
             f"Changing the command or its body file needs a new ask.")

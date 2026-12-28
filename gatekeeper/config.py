@@ -30,6 +30,7 @@ class Settings:
     owner_targets: tuple = ()
     # program text: read script files a command runs, pin them by hash at run time, and
     # the owner's own sending scripts, as {absolute path: sha256}.
+    stop_list: str = ""  # one STOP list shared with other profiles, the send door and scripts
     unread_programs: str = "hold"
     check_scripts: bool = True
     pin_scripts: bool = True
@@ -57,6 +58,8 @@ class Settings:
         if (not isinstance(result.owner_targets, (list, tuple)) or len(result.owner_targets) > 32 or
                 any(not isinstance(v, str) or not v.strip() or len(v) > 128 for v in result.owner_targets)):
             raise ValueError("invalid owner targets")
+        if not isinstance(result.stop_list, str) or len(result.stop_list) > 512:
+            raise ValueError("invalid STOP list path")
         if result.unread_programs not in ("hold", "log"):
             raise ValueError("unread_programs must be hold or log")
         if type(result.check_scripts) is not bool or type(result.pin_scripts) is not bool:

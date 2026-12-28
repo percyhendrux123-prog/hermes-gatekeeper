@@ -16,6 +16,18 @@ def check(db, recipient):
     return ("block", "suppressed") if linked else None
 
 
+def check_person(db, forms):
+    """STOP under any written form of one or more people. A form the store can't key has others that it can."""
+    for form in forms:
+        try:
+            stopped = check(db, form)
+        except ValueError:
+            continue
+        if stopped:
+            return stopped
+    return None
+
+
 def link(db, handles, people):
     """Record whose handle this is, so a STOP on their number or email covers it too.
 

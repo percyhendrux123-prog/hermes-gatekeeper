@@ -182,7 +182,7 @@ known identity. `require_consent: true` blocks unrecorded alternate addresses.
 
 | Rule | Result |
 |---|---|
-| Suppressed recipient | **block**, always; approval or new consent cannot override |
+| Suppressed recipient, however the number is written, or anyone in a chat the send names | **block**, always; approval or new consent cannot override |
 | Missing consent for this channel | **block** by default |
 | Outside known recipient-local permitted hours | **block** |
 | Unknown/missing/invalid recipient timezone | **approve**; never infer location |
@@ -192,7 +192,7 @@ known identity. `require_consent: true` blocks unrecorded alternate addresses.
 | Send-looking tool Gatekeeper cannot parse (connector, MCP, plain name, cron delivery) | **approve**; consent, STOP and quiet hours are *not* checked |
 | Every applicable rule passes | no Gatekeeper veto; other Hermes guards still apply |
 | A send to a channel on `owner_targets`, and nobody else | passes; the text is not inspected |
-| A blocked send with a signed approval for that exact command | passes **once**; never past a STOP |
+| A blocked send with a signed approval for that exact command, read by the approver | passes **once** across all profiles; never past a STOP, never after a missed STOP |
 | An approved send to a handle nobody linked to a person | **block** (`unmatched_recipient`) |
 | Program text or a script that sends, or that can't be read | **block** (`unread_program`); no approval releases it |
 | Invalid settings, unreadable/corrupt storage, log failure or evaluation error | **block** recognized sends |
@@ -279,6 +279,7 @@ approver_profile: default
 approval_ttl_hours: 24
 ask_command: ""
 owner_targets: []
+stop_list: ""
 unread_programs: hold
 check_scripts: true
 pin_scripts: true
@@ -289,6 +290,11 @@ trusted_scripts:
 * `trusted_scripts` lists your own scripts that may send, with the SHA-256 of each
   (`shasum -a 256 <file>`). Only those exact bytes pass, and what they send is not checked. Update the
   hash when you edit the script.
+* `stop_list` is one STOP list for everything that sends. Without it, each profile keeps its own, and a
+  script that sends by itself reads none. Make it once
+  (`python3 -m gatekeeper.stoplist new ~/.hermes/stop-list.jsonl`), set the path in every profile, and have your
+  own scripts run `python3 -m gatekeeper.stoplist check <list> <who>` (or `chat-id:72`) and go on only when it
+  exits 0. It holds hashes, no names or numbers. If the list can't be read, nothing is sent.
 * `unread_programs: log` lets text the gate can't read run, and writes it to the decision log as
   `unread_program`. In a week of our own agents' work about 1 terminal call in 100 was held for that reason
   and was harmless, so start with `log`, look, then `hold`. A send the gate can see is held either way.
@@ -298,7 +304,7 @@ trusted_scripts:
 
 * `mode: log` checks every call the same way, writes what it would have done to the log and to
   `shadow.jsonl`, and lets every call through, STOP included. Use it only to measure.
-* `owner_targets` (default empty) lists your own channels, for example `chat:54` or your number. A
+* `owner_targets` (default empty) lists your own channels, for example `chat:12` or your number. A
   plain send whose every recipient is on the list passes without consent, quiet hours or wording
   checks. The list covers one simple command, with no variables or chained commands.
 * The approval settings are explained next.
@@ -327,16 +333,18 @@ Off unless you set both `approvals_ledger` and `approvals_key`. The
    directory and the bytes of every body file it names.
 2. The agent asks for approval with that key. The profile named in `approver_profile` approves or
    refuses, or passes the question to you.
-3. An approval counts only if its row is signed with the key file, names this `send_key`, is at
-   most `approval_ttl_hours` old and has not been used. Then the identical command runs once.
+3. An approval counts only if its row is signed with the key file, names this `send_key`, says the
+   approver was shown this exact command and these exact message files, is at
+   most `approval_ttl_hours` old and has not been used by any profile. Then the identical command runs once.
+   The send has to be the whole command: no `cd ... &&`, loop, pipe or batch with it.
 
 The approver cannot approve its own ask; the one exception is an ask filed by a kanban worker
 that front-desk marked `self_approved`. A send with a variable, a pipe, a relative path or any other
 part Gatekeeper cannot pin down can't be approved, and neither can one that names no recipient (a Gmail
 reply, a saved draft, a send to a default channel).
 STOP is checked again before release, on every number and address in the command and its body files.
-For `imsg --chat-id N` that means reading who is in the chat from the Messages database; if it can't
-be read, the send stays blocked. Anyone who can read the key file can sign an approval, so keep it
+For a chat (`imsg --chat-id`, `--chat-guid`, `--chat-identifier`) that means reading who is in it from the
+Messages database; if nobody can be read, the send stays blocked. Anyone who can read the key file can sign an approval, so keep it
 0600 and away from agents; Gatekeeper refuses a key that others can read.
 
 `ask_command` replaces the tool name in the block message with a command of your own, for profiles
@@ -388,8 +396,8 @@ without a password, control a root Docker daemon, or hold any other login that c
   door's user would need its own signed-in desktop session with its own Messages account. We have not tested
   that. A gateway that sends with a token or key fits today.
 - **It has not been run with a real send program**, only made-up ones.
-- It is separate from the Hermes plugin. The plugin doesn't start it, and its STOP list is the door's own, so
-  record a STOP in both.
+- It is separate from the Hermes plugin, which doesn't start it. Its STOP list is its own. Set `stop_list` in both
+  and the door also honours every STOP Gatekeeper sees.
 
 ## STOP and inbound visibility
 

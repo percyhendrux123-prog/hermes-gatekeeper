@@ -7,7 +7,10 @@
 - Programs that run other programs (`osascript`, `open --args`, `git` pagers and aliases, `man -P`, `less`, `at`, `crontab`, `entr`, `socat`, `nc`, `awk`, `make`, `npm run` and more) are judged by what they run. `shortcuts run` and Automator are held.
 - `execute_code`, `process_manage` input and `cronjob_manage` scripts get the same check.
 - `/gatekeeper link <handle> <number, email or nobody>`: an approved send to a handle needs to know whose it is, so a STOP on the person covers it. A Gmail reply, a saved draft or a send with no named recipient can no longer be released.
-- STOP matches numbers written with `_`, `/` or other scripts' digits.
+- STOP matches a number however it is written (with or without `+1`, dots, `_`, `/`, other scripts' digits), on plain sends too, and covers everyone in a chat named by `--chat-id`, `--chat-guid` or `--chat-identifier`, quoted or not.
+- `stop_list`: one STOP list shared by every profile, the send door and your own scripts.
+- An approval counts only for the exact command and message files the approver was shown (needs front-desk 0.5.0), once across all profiles, and only when the send is the whole command. Batches can't be approved. After a missed STOP nothing is released.
+- Long message files are checked in linear time.
 - Reading Gmail through `gws` from Python with a variable argument is no longer held.
 - New, optional: the send door (`send_door/`). The send login, the STOP list and the owner's yes live with another OS user.
 - **Before you upgrade:** scripts of yours that send are held until you add them to `trusted_scripts`, unless they only reach `owner_targets`. If your `terminal` runs in a container or on another machine, set `check_scripts: false`.

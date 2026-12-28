@@ -80,6 +80,10 @@ config_schema:
     type: list
     default: []
     description: "The owner's own channels (e.g. push, chat:<id>, a number). A send whose every executed recipient is on this list passes without an ask; the body is not inspected. Empty = none."
+  stop_list:
+    type: str
+    default: ""
+    description: "Path of one STOP list shared by every profile, the send door and your own sending scripts (make it with python3 -m gatekeeper.stoplist new <path>). A STOP Gatekeeper sees is added to it. When set, a send is held if anyone on it is a recipient, or if the list can't be read. Empty = this profile's own list only."
   unread_programs:
     type: str
     default: "hold"

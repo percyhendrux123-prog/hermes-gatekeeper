@@ -52,7 +52,7 @@ def command(service, raw="", *, platform="", source=None, **kwargs):
                 return "\n".join(f"{datetime.fromtimestamp(r['at'], timezone.utc).isoformat()} | {r['channel']} | "
                                  f"{r['recipient_id'][:12]} | {r['rule']} | {r['outcome']}" for r in rows) or "No decisions yet."
             if name == "optout" and len(args) == 1:
-                service.ledger.optout(db, args[0])
+                service.optout(db, args[0], "owner")
                 return "Gatekeeper: recipient suppressed. Approval and new consent cannot override suppression."
             if name == "link" and len(args) == 2:
                 handle, person = args

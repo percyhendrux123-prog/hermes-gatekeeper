@@ -6,7 +6,7 @@ import logging
 import os
 from threading import Event
 
-from . import approval, consent, double_text, escalate, history, quiet_hours, suppression, wording
+from . import approval, consent, double_text, escalate, history, quiet_hours, stoplist, suppression, wording
 from .classify import Context, Uninspectable, Unread, classify
 from .programs import SEND, pinned
 from .storage import body_hash
@@ -43,8 +43,24 @@ class Gatekeeper:
         self.trusted = {os.path.realpath(os.path.expanduser(p)): h
                         for p, h in getattr(settings, "trusted_scripts", {}).items()}
 
+    def stopped(self, db, forms):
+        """STOP on this profile's list or the shared one, for every written form and linked handle."""
+        found = suppression.check_person(db, forms)
+        shared = getattr(self.settings, "stop_list", "")
+        if found or not shared:
+            return found
+        keys = stoplist.ids(forms)
+        for key in list(keys):
+            keys.update(r[0] for r in db.execute("SELECT person_id FROM people WHERE handle_id=? AND person_id!=''", (key,)))
+        return ("block", "suppressed") if stoplist.stopped(shared, keys) else None
+
+    def optout(self, db, who, source):
+        self.ledger.optout(db, who)
+        if getattr(self.settings, "stop_list", ""):
+            stoplist.add(self.settings.stop_list, who, source)
+
     def evaluate(self, db, send, now):
-        hard = (suppression.check(db, send.recipient) or
+        hard = (self.stopped(db, approval.recipient_forms(send.recipient) + approval.handle_forms(send.recipient)) or
                 consent.check(db, send.recipient, send.channel, self.settings.require_consent))
         if hard:
             return [hard]
@@ -168,6 +184,8 @@ class Gatekeeper:
                 return self._pass_released(tool_name, args)
         except Exception:
             logger.warning("Gatekeeper owner-channel check failed; the send stays held.")
+        if self.config_error or self.unhealthy.is_set():
+            return directive("block", ["gate_unavailable"])  # a STOP may have been missed: nothing is released
         if not getattr(s, "approvals_ledger", ""):
             return directive("block", rules)
         try:
@@ -182,7 +200,7 @@ class Gatekeeper:
             sign_key = approval.load_key(getattr(s, "approvals_key", ""))
             asks = approval.find_approvals(s.approvals_ledger, key, approver=s.approver_profile,
                                            ttl_hours=s.approval_ttl_hours, now=self.now().timestamp(),
-                                           sign_key=sign_key)
+                                           sign_key=sign_key, covers=approval.covered(tool_name, args))
             if asks:
                 with self.ledger.transaction() as db:
                     # an approval never overrides a STOP, terminal sends included.
@@ -197,15 +215,14 @@ class Gatekeeper:
                     if "uninspectable" in rules and not named:
                         return {"action": "block", "message": "Gatekeeper: uninspectable. Send blocked. The call names no "
                                 "recipient, so STOP cannot be checked and no approval can release it."}
-                    for who in named:
-                        try:
-                            stopped = suppression.check(db, who)
-                        except ValueError:
-                            continue  # one written form the store cannot key; its other forms are checked
-                        if stopped:
-                            return directive("block", ["suppressed"])
+                    if self.stopped(db, named):
+                        return directive("block", ["suppressed"])
                     for ask_id in asks:  # a used approval never shadows a newer one
                         if db.execute("SELECT 1 FROM approval_uses WHERE ask_id=?", (ask_id,)).fetchone():
+                            continue
+                        if approval.is_used(s.approvals_ledger, ask_id):
+                            continue  # another profile spent it
+                        if consume and not approval.use_once(s.approvals_ledger, ask_id):
                             continue
                         if consume:
                             db.execute("INSERT INTO approval_uses (ask_id, send_key, at) VALUES (?,?,?)",
@@ -217,7 +234,8 @@ class Gatekeeper:
         except Exception:
             logger.warning("Gatekeeper approval lookup failed; the send stays held.")
         return {"action": "block", "message": approval.ask_hint(key, ", ".join(sorted(set(rules))),
-                                                               getattr(s, "ask_command", ""))}
+                                                               getattr(s, "ask_command", ""),
+                                                               tool_name.rsplit(".", 1)[-1])}
 
     def decide(self, tool_name="", args=None, **kwargs):
         context = self.context(kwargs)

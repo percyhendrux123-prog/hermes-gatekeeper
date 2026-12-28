@@ -57,7 +57,7 @@ CODE_RUNNERS = {"python", "python3", "node", "deno", "bun", "perl", "ruby", "osa
 # comment) and a chat it starts runs under its own gated session.
 # Wrappers whose following words are the real command.
 WRAPPERS = {"env", "nice", "nohup", "time", "command", "exec", "builtin", "caffeinate", "stdbuf",
-            "timeout", "gtimeout", "chronic", "unbuffer", "devlock-run", "sudo", "doas",
+            "timeout", "gtimeout", "chronic", "unbuffer", "sudo", "doas",
             # launchers that run the words after them
             "arch", "xcrun", "setsid", "taskpolicy", "ionice", "nice", "gnice", "sandbox-exec",
             # more launchers that run the words after their options
@@ -221,7 +221,12 @@ def _is_send_words(words):
     if program == "imsg":
         return rest[:1] == ["send"]
     if program in {"hermes", "hermes-agent", "hermes_cli", "hermes_cli.main"}:
-        return "send" in rest[:4]
+        if "send" in rest[:4]:
+            return True
+        # any number of global options before it: hermes --a --b x --c send
+        before = rest[:rest.index("send")] if "send" in rest else None
+        return before is not None and all(
+            w.startswith("-") or i and before[i - 1].startswith("-") and "=" not in before[i - 1] for i, w in enumerate(before))
     if program == "gws":
         return gws_send_kind(words) is not None
     if program.startswith("python") and rest[:2] == ["-m", "hermes_cli.main"]:

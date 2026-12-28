@@ -25,7 +25,7 @@ def observe(service, *, platform="", source=None, message_id="", text="", **kwar
                 raise ValueError("missing STOP sender")
             with service.ledger.transaction() as db:
                 for target in targets:
-                    service.ledger.optout(db, target)
+                    service.optout(db, target, "inbound")
                     service.ledger.log(db, platform, target, "", text, "inbound_stop", "block", service.now().timestamp())
             return {"action": "handled"}  # do not emit an unsolicited confirmation
         if dm and chat:

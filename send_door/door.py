@@ -25,6 +25,7 @@ the code.
    "senders": {"sms": ["/usr/local/bin/send-sms"]},   gets {"to": ..., "text": ...} on stdin
    "notify": ["/usr/local/bin/tell-owner"],           the question on stdin
    "replies": ["/usr/local/bin/owner-replies"],       optional
+   "stop_list": "/srv/stop-list.jsonl",               optional, shared with Gatekeeper; the door only reads it
    "timezone": "America/Chicago", "start": "08:00", "end": "21:00"}
 
 Start it from a small root-owned launcher with ``python3 -I`` (see tests/two_users/linux.sh). What
@@ -52,7 +53,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from gatekeeper import consent, quiet_hours, suppression
+from gatekeeper import consent, quiet_hours, stoplist, suppression
 from gatekeeper.approval import handle_forms, recipient_forms
 from gatekeeper.storage import Ledger, canonical_recipient, is_address
 
@@ -176,13 +177,15 @@ class Door:
         return forms
 
     def _stopped(self, db: sqlite3.Connection, forms: list) -> bool:
-        for form in forms:
-            try:
-                if suppression.check(db, form):
-                    return True
-            except ValueError:
-                continue
-        return False
+        if suppression.check_person(db, forms):
+            return True
+        shared = self.config.get("stop_list")  # read only here: a list the agent's side keeps can only add a STOP
+        if not shared:
+            return False
+        try:
+            return stoplist.stopped(shared, stoplist.ids(forms))
+        except stoplist.Unreadable:
+            raise Refused("the shared STOP list can't be read") from None
 
     def _quiet(self, db: sqlite3.Connection, channel: str, to: str) -> bool:
         contact = consent.contact(db, to, channel)

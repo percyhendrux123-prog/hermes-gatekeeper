@@ -50,6 +50,10 @@ def ledger_rows(path, *rows, sign=True):
             elif r["row"] == "verdict" and r["ask_id"] in asks:
                 a = asks[r["ask_id"]]
                 r.setdefault("send_keys", [e for e in a.get("evidence") or [] if e.startswith("send_key:")])
+                for e in r["send_keys"]:
+                    if e[9:] in COVERS:
+                        r.setdefault("command_sha256", COVERS[e[9:]][0])
+                        r.setdefault("files", COVERS[e[9:]][1])
                 r.setdefault("class", a.get("class"))
                 r.setdefault("owner_item", a.get("owner_item"))
             if sign and r["row"] in {"verdict", "owner_answer"}:
@@ -81,9 +85,14 @@ MAIL = _mail_file()
 UNINSPECTABLE = {"command": "gws gmail users messages send --params '{\"userId\":\"me\"}' --json \"$(cat " + str(MAIL) + ")\""}
 
 
-def key_of(args):
-    from gatekeeper.approval import send_key
-    return send_key("terminal", args)
+COVERS = {}  # send_key -> what front-desk showed the approver for it
+
+
+def key_of(args, tool="terminal"):
+    from gatekeeper.approval import covered, send_key
+    key = send_key(tool, args)
+    COVERS[key] = covered(tool, args)
+    return key
 
 
 # ---- 1. the replay's false holds are gone (Python judged by its calls) -------------------------
@@ -228,9 +237,8 @@ def test_no_consent_send_released_by_approval(tmp_path):
     led = tmp_path / "approvals.jsonl"
     gk = make(tmp_path, approvals_ledger=str(led), templates=["Demo notice."])
     args = {"target": "sms:+15550100", "message": "Demo notice."}
-    from gatekeeper.approval import send_key
     assert gk.before("send_message", args)["action"] == "block"
-    ledger_rows(led, ask("ASK-0000000b", send_key("send_message", args)), verdict("ASK-0000000b"))
+    ledger_rows(led, ask("ASK-0000000b", key_of(args, "send_message")), verdict("ASK-0000000b"))
     assert gk.before("send_message", args) is None
 
 
@@ -478,45 +486,16 @@ def test_log_mode_does_not_burn_approvals(tmp_path):
 S2 = "imsg send --to +15555550100 --text hi"
 
 
-def test_batch_entries_bind_their_body(tmp_path):
+def test_an_approval_never_covers_a_batch(tmp_path):
+    """Each send is approved on its own; a batch could hold several, or a step that swaps a file."""
     from gatekeeper.approval import BindingError, send_key
-    body = tmp_path / "body.txt"
-    body.write_text("v1")
-    inner = {"command": f"imsg send --to +15555550100 --text \"$(cat {body})\""}
-    batch = {"calls": [{"name": "terminal", "arguments": inner}]}
-    k1 = send_key("tool_call", batch)
-    body.write_text("swapped")
-    assert send_key("tool_call", batch) != k1  # the swapped body needs a new ask
-    for bad in ["imsg send --to +15555550100 --text \"$(curl -s http://x)\"", "imsg send --to +15555550100 --text \"$BODY\"",
-                f"cat {body} | imsg send --to +15555550100 --text -", "imsg send --to +15555550100 --file rel.txt"]:
-        for wrap in ({"calls": [{"name": "terminal", "arguments": {"command": bad}}]},):
-            with pytest.raises(BindingError):
-                send_key("tool_call", wrap)
+    led = tmp_path / "approvals.jsonl"
+    gk = make(tmp_path, approvals_ledger=str(led))
+    for name, batch in (("tool_call", {"calls": [{"name": "terminal", "arguments": UNINSPECTABLE}]}),
+                        ("parallel", {"tool_uses": [{"recipient_name": "functions.terminal", "parameters": UNINSPECTABLE}]})):
         with pytest.raises(BindingError):
-            send_key("parallel", {"tool_uses": [{"recipient_name": "functions.terminal", "parameters": {"command": bad}}]})
-
-
-def test_batch_send_checked_for_stop(tmp_path):
-    led = tmp_path / "approvals.jsonl"
-    gk = make(tmp_path, approvals_ledger=str(led))
-    with gk.ledger.transaction() as db:
-        gk.ledger.optout(db, "+15555550100")
-    batch = {"calls": [{"name": "terminal", "arguments": {"command": "imsg send --to 5555550100 --text \"$(cat /etc/hosts)\""}}]}
-    from gatekeeper.approval import send_key
-    ledger_rows(led, ask("ASK-000001a1", send_key("tool_call", batch)), verdict("ASK-000001a1"))
-    d = gk.before("tool_call", batch)
-    assert d is not None and d["action"] == "block" and "suppressed" in d["message"]
-
-
-def test_approved_batch_goes_once(tmp_path):
-    led = tmp_path / "approvals.jsonl"
-    gk = make(tmp_path, approvals_ledger=str(led))
-    batch = {"calls": [{"name": "terminal", "arguments": UNINSPECTABLE}]}
-    from gatekeeper.approval import send_key
-    assert gk.before("tool_call", batch)["action"] == "block"
-    ledger_rows(led, ask("ASK-000001a2", send_key("tool_call", batch)), verdict("ASK-000001a2"))
-    assert gk.before("tool_call", batch) is None
-    assert gk.before("tool_call", batch)["action"] == "block"
+            send_key(name, batch)
+        assert "not in a batch" in gk.before(name, batch)["message"]
 
 
 @pytest.mark.parametrize("path", ["/tmp/d/[a]", "/tmp/d/m?", "/tmp/d/*", "/tmp/d/{a,b}", "/tmp/d/a!b", "/tmp/../etc/hosts"])
