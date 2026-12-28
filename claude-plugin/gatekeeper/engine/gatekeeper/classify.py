@@ -1,6 +1,6 @@
 """A deliberately bounded classifier, not a shell parser or an egress firewall."""
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email import policy as email_policy
 from email.parser import BytesParser
 from email.utils import getaddresses
@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 import re
 import shlex
 
+from . import programs
 from .consent import channel_id
 from .shellscan import MENTION, executes_send, gws_send_kind
 from .storage import canonical_recipient
@@ -16,6 +17,21 @@ from .storage import canonical_recipient
 
 class Uninspectable(ValueError):
     """A recognized send cannot safely be evaluated."""
+
+
+class Unread(Uninspectable):
+    """A command runs program text that sends, or that the gate cannot read. ``str()`` is a fixed reason."""
+
+
+@dataclass
+class Context:
+    """What the gate knows about the shell a call runs in. None in ``classify`` skips the program check."""
+    cwd: str = ""
+    trusted: dict = field(default_factory=dict)
+    variables: dict = field(default_factory=dict)
+    owner: object = None
+    files: bool = True  # read script files
+    pins: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -182,13 +198,27 @@ def gws(command, tokens):
     return [Send("email", canonical_recipient(r), "", message) for r in dict.fromkeys(recipients)]
 
 
-def terminal(args):
+def _check(found, context):
+    reason, pins = found
+    if reason:
+        raise Unread(reason)
+    context.pins.update(pins)
+
+
+def terminal(args, context=None):
     command = args.get("command")
     if not isinstance(command, str):
         raise ValueError("invalid terminal input")
     try:
         if not executes_send(command):
-            return []  # send words only as data (grep, quoted text, a heredoc to a file)
+            # Send words only as data (grep, quoted text, a heredoc to a file). What the command
+            # hands to an interpreter still has to be read: variables, stdin, encodings, files.
+            if context is not None:
+                workdir = args.get("workdir")
+                _check(programs.scan(command, cwd=workdir if isinstance(workdir, str) and workdir else context.cwd,
+                                     trusted=context.trusted, variables=context.variables, owner=context.owner,
+                                     files=context.files), context)
+            return []
     except RecursionError:
         pass
     normalized = command.replace("\\\n", "")
@@ -246,8 +276,30 @@ def terminal(args):
     return native({"target": options["--service"] + ":" + options["--to"], "message": options["--text"]})
 
 
-def classify(tool_name, args, _depth=0):
+def _other_code(name, args, context):
+    """Tools that run code without a terminal command: Python source, text typed into a running
+    program, and a script handed to the scheduler."""
+    if name == "execute_code" and isinstance(args.get("code"), str):
+        _check(programs.scan_code(args["code"], cwd=context.cwd, trusted=context.trusted, owner=context.owner), context)
+    elif name == "process_manage" and args.get("action") in {"write", "submit"}:
+        data = str(args.get("data") or "")
+        if executes_send(data) or programs.scan(data, cwd=context.cwd, trusted=context.trusted, owner=context.owner,
+                                                files=context.files)[0] == programs.SEND:
+            raise Unread(programs.SEND)
+    elif name in {"cronjob_manage", "cronjob"} and context.files:
+        for key in ("script", "monitor_script"):
+            path = args.get(key)
+            if isinstance(path, str) and path and programs.scan_file(
+                    path, cwd=context.cwd, trusted=context.trusted, owner=context.owner)[0] == programs.SEND:
+                raise Unread(programs.SEND)
+
+
+def classify(tool_name, args, _depth=0, context=None):
     name = tool_name.rsplit(".", 1)[-1] if isinstance(tool_name, str) else ""
+    if name in {"execute_code", "process_manage", "cronjob_manage", "cronjob"}:
+        if context is not None and isinstance(args, dict):
+            _other_code(name, args, context)
+        return []
     if name not in {"send_message", "terminal", "tool_call", "parallel"}:
         return []
     try:
@@ -256,7 +308,7 @@ def classify(tool_name, args, _depth=0):
         if name == "send_message":
             return native(args)
         if name == "terminal":
-            return terminal(args)
+            return terminal(args, context)
         field, name_key, args_key = ("calls", "name", "arguments") if name == "tool_call" else ("tool_uses", "recipient_name", "parameters")
         calls = args[field]
         if not isinstance(calls, list) or len(calls) > 128:
@@ -265,7 +317,9 @@ def classify(tool_name, args, _depth=0):
         for call in calls:
             if not isinstance(call, dict) or not isinstance(call.get(name_key), str) or not isinstance(call.get(args_key), dict):
                 raise ValueError("invalid entry")
-            sends.extend(classify(call[name_key], call[args_key], _depth + 1))
+            sends.extend(classify(call[name_key], call[args_key], _depth + 1, context))
         return sends
+    except Unread:
+        raise
     except (ValueError, KeyError, StopIteration, TypeError, UnicodeError) as exc:
         raise Uninspectable("recognized send or batch cannot be inspected") from exc

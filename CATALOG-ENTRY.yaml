@@ -4,7 +4,7 @@ title: Gatekeeper
 repo: https://github.com/percyhendrux123-prog/hermes-gatekeeper
 sha: TBD
 subdir: ""
-version: "0.2.0"
+version: "0.3.0"
 maintainer: Deploy Axiom
 tier: community
 category: automation
@@ -19,13 +19,14 @@ description: >-
   model-callable send_message tool. Other tools whose names look like a send (connectors__*,
   mcp tools, plain names, and a cronjob_manage create/update/run with a delivery target) are not
   parsed: they only require owner approval, because consent, STOP and quiet hours cannot be
-  checked for them. Browser and computer-use driving of an app, script files run from disk and a
-  subprocess started inside execute_code are not inspected. Rules: absolute suppression, per-channel consent and recipient-local quiet hours
+  checked for them. Code a command runs is read first (shell text, script files, execute_code): if it sends
+  or can't be read, the call is held, and a script that passes runs behind a hash check. Browser and
+  computer-use driving of an app, and what an installed program or a subprocess of it does by itself, are not inspected. Rules: absolute suppression, per-channel consent and recipient-local quiet hours
   (block), and native Hermes approval requests for unanswered threads, minimum gaps and
   unapproved wording (the host auto-approves these under --yolo, approvals off and hermes -z).
   Uses the public post_gateway_admission hook to record observed STOP keywords and DM replies
   (excludes control, approval, steering and slash-command traffic). Reads tool arguments,
-  results and normalized inbound snapshots; writes only profile-local SQLite (owner-only
+  results, normalized inbound snapshots and, in memory only, the script files a command would run; writes only profile-local SQLite (owner-only
   permissions) with recipient/thread hashes, message SHA-256, decision metadata, consent
   source/date, timezone/region and owner template variables. No raw message-body log; hashes
   are not anonymity. Optional, off by default: a blocked send can run once on a signed approval from the
@@ -34,11 +35,11 @@ description: >-
   calls, telemetry or core patches. Invalid settings or storage errors block recognized sends.
 known_issues:
   - "Not an egress firewall. Send-looking connector/MCP/plain tools and cron deliveries get an owner-approval request only; consent, STOP and quiet hours are not checked for them, and a differently named sender is not seen (add extra_send_tool_patterns)."
-  - "Browser/computer-use driving of an app, script files run from disk, a subprocess inside execute_code, direct delivery and later argument rewrites are not governed."
+  - "Browser/computer-use driving of an app, what an installed or compiled program does by itself, scripts on another machine, direct delivery and later argument rewrites are not governed. Code that runs as the owner with the owner's send login can hide from any reader; the optional send_door moves that login to another OS user."
   - "The agent-visible send path is the terminal tool; Hermes has no model-callable send_message tool."
   - "approve rules, including unrecognized-send-tool escalation, are host-owned: --yolo, approvals.mode off and hermes -z auto-approve them; block rules still apply."
   - "Inbound hook omits control/approval/steering/slash traffic; manually record unseen optouts/replies."
-  - "No address-book or alias/group-membership resolution; use stable target identities."
+  - "No address-book or group-membership lookup; the owner links a chat handle to a person once."
 capabilities:
   provides_tools: []
   provides_hooks: [pre_tool_call, post_tool_call, post_gateway_admission]

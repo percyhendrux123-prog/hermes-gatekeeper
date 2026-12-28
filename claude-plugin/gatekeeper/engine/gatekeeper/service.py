@@ -1,11 +1,14 @@
 """Public hook policy orchestration. The host, never this plugin, sends."""
 from datetime import datetime, timezone
+from collections import OrderedDict
 import json
 import logging
+import os
 from threading import Event
 
 from . import approval, consent, double_text, escalate, history, quiet_hours, suppression, wording
-from .classify import classify, Uninspectable
+from .classify import Context, Uninspectable, Unread, classify
+from .programs import pinned
 from .storage import body_hash
 
 logger = logging.getLogger("hermes-gatekeeper")
@@ -35,6 +38,10 @@ class Gatekeeper:
         self.config_error = config_error
         self.unhealthy = Event()
         self.released = set()
+        self.shells = OrderedDict()  # per session: the folder and plain variables the last command left
+        self.session_cwd = lambda: ""
+        self.trusted = {os.path.realpath(os.path.expanduser(p)): h
+                        for p, h in getattr(settings, "trusted_scripts", {}).items()}
 
     def evaluate(self, db, send, now):
         hard = (suppression.check(db, send.recipient) or
@@ -47,6 +54,32 @@ class Gatekeeper:
                                    min_gap=self.settings.min_gap_seconds),
                  wording.check(send.message, self.settings.templates, json.loads(contact.get("variables", "{}")))]
         return [r for r in rules if r] or [("pass", "routine")]
+
+    def _shell(self, kwargs):
+        key = str(kwargs.get("task_id") or kwargs.get("session_id") or "")
+        shell = self.shells.setdefault(key, {"cwd": "", "vars": {}})
+        self.shells.move_to_end(key)
+        while len(self.shells) > 256:
+            self.shells.popitem(last=False)
+        return shell
+
+    def context(self, kwargs):
+        shell = self._shell(kwargs)
+        try:
+            cwd = shell["cwd"] or self.session_cwd() or ""
+        except Exception:
+            cwd = ""
+        owners = getattr(self.settings, "owner_targets", ())
+        return Context(cwd=cwd, variables=shell["vars"], trusted=self.trusted,
+                       owner=(lambda words: approval.owner_words(words, owners)) if owners else None,
+                       files=getattr(self.settings, "check_scripts", True))
+
+    def unread(self, why, tool_name, args):
+        """Program text that sends or can't be read. No approval binds to text nobody has seen."""
+        self.error("unread_program", tool_name, args)
+        return {"action": "block", "message": f"Gatekeeper: held, because {why}. Nothing ran. Write the command out with its "
+                "real values, or put it in a script file and run that by its full path. If it is a script the owner "
+                "wants to send with, the owner adds it to trusted_scripts."}
 
     def error(self, rule, tool_name, args):
         # Never serialize exception messages: they can include args, paths or bodies.
@@ -85,7 +118,8 @@ class Gatekeeper:
         result = self.decide(tool_name, args, **kwargs)
         if result is None or getattr(self.settings, "mode", "enforce") != "log":
             return result
-        self.shadow(tool_name, result)
+        if result.get("action") != "modify":
+            self.shadow(tool_name, result)
         return None
 
     def shadow(self, tool_name, result):
@@ -130,6 +164,7 @@ class Gatekeeper:
             return directive("block", rules)
         try:
             key = approval.send_key(tool_name, args)
+            approval.handles(tool_name, args)  # a send that names no recipient can't be released
         except approval.BindingError as exc:
             return {"action": "block", "message": "Gatekeeper: " + ", ".join(sorted(set(rules))) +
                     f". Send blocked. No approval can bind to it: {exc}."}
@@ -144,6 +179,13 @@ class Gatekeeper:
                 with self.ledger.transaction() as db:
                     # an approval never overrides a STOP, terminal sends included.
                     named = approval.recipients(tool_name, args)
+                    unmatched = [h for h in approval.handles(tool_name, args)
+                                 if not any(suppression.matched(db, f) for f in approval.handle_forms(h))]
+                    if unmatched:
+                        return {"action": "block", "message": "Gatekeeper: unmatched_recipient. Send blocked. The target is a "
+                                "handle, and a STOP is kept under a number or email, so it can't be checked. The owner "
+                                "runs /gatekeeper link <handle> <number, email or nobody> once."}
+                    named += [f for h in approval.handles(tool_name, args) for f in approval.handle_forms(h)]
                     if "uninspectable" in rules and not named:
                         return {"action": "block", "message": "Gatekeeper: uninspectable. Send blocked. The call names no "
                                 "recipient, so STOP cannot be checked and no approval can release it."}
@@ -170,8 +212,11 @@ class Gatekeeper:
                                                                getattr(s, "ask_command", ""))}
 
     def decide(self, tool_name="", args=None, **kwargs):
+        context = self.context(kwargs)
         try:
-            sends = classify(tool_name, args)
+            sends = classify(tool_name, args, context=context)
+        except Unread as exc:
+            return self.unread(str(exc), tool_name, args)
         except Uninspectable:
             result = self.release(tool_name, args, ["uninspectable"])
             if result is not None:
@@ -180,7 +225,11 @@ class Gatekeeper:
         except Exception:
             return self.error("gate_error", tool_name, args)
         if not sends:
-            return self.escalation(tool_name, args, kwargs)
+            held = self.escalation(tool_name, args, kwargs)
+            if held is None and context.pins and getattr(self.settings, "pin_scripts", True) and \
+                    tool_name.rsplit(".", 1)[-1] == "terminal":
+                return {"action": "modify", "args": {"command": pinned(args["command"], context.pins)}}
+            return held
         try:
             if self.config_error or self.unhealthy.is_set():
                 return self.error("gate_unavailable", tool_name, args)
@@ -203,6 +252,16 @@ class Gatekeeper:
         except Exception:
             return self.error("gate_error", tool_name, args)
 
+    def observe_cwd(self, tool_name, result, kwargs):
+        """A terminal keeps its folder between calls and reports it; relative scripts start there."""
+        try:
+            if tool_name.rsplit(".", 1)[-1] == "terminal":
+                data = json.loads(result) if isinstance(result, str) else result
+                if isinstance(data, dict) and isinstance(data.get("cwd"), str) and os.path.isabs(data["cwd"]):
+                    self._shell(kwargs)["cwd"] = data["cwd"]
+        except Exception:
+            pass
+
     def inbound(self, **kwargs):
         from .inbound import observe
         return observe(self, **kwargs)
@@ -212,6 +271,7 @@ class Gatekeeper:
         return command(self, raw, **kwargs)
 
     def after(self, tool_name="", args=None, result="", status="", **kwargs):
+        self.observe_cwd(tool_name, result, kwargs)
         try:
             sends = classify(tool_name, args)
             if not sends or tool_name.rsplit(".", 1)[-1] not in {"send_message", "terminal"}:

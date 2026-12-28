@@ -30,9 +30,10 @@ import shlex
 import time
 from pathlib import Path, PurePosixPath
 
+from .storage import is_address
 from .shellscan import (CODE_MENTION, CODE_RUNNERS, MENTION, SHELL_STRING_RUNNERS, SHELLS, _base,
                         _is_send_words, _owner_program, _segments, _split_heredocs, _strip_prefix,
-                        _substitutions, executes_send)
+                        _substitutions, executes_send, gws_send_kind)
 
 # a bound path is plain characters only, so the shell cannot glob or brace-expand it
 _PATH_OK = re.compile(r"/[A-Za-z0-9_./-]+")
@@ -339,6 +340,62 @@ def executed_sends(command):
     return sends, opaque
 
 
+def owner_words(words, owner_targets):
+    """The same test for a send met inside a script, from its words. The text may be unknown."""
+    try:
+        target = _owner_send_target(shlex.join(words))
+    except Exception:
+        return False
+    return target is not None and target in {_norm_target(t) for t in owner_targets}
+
+
+def handle_forms(value):
+    """The written forms of a handle that is not a number or email: with and without channel and @."""
+    raw = str(value).strip()
+    bare = raw.split(":", 1)[1] if re.match(r"[a-z][a-z0-9_-]{0,63}:", raw) else raw
+    return list(dict.fromkeys(f for f in (raw, bare, bare.lstrip("@"), "@" + bare.lstrip("@")) if f.strip("@")))
+
+
+_TARGET_FLAGS = {"--to", "-t", "--handle", "--cc", "--bcc", "--chat-identifier", "--chat-guid"}
+
+
+def handles(tool_name, args):
+    """Targets of a terminal send that are neither a number nor an email, so a STOP kept under a
+    number can't be compared with them. Raises BindingError for a send that shows no target."""
+    name = tool_name.rsplit(".", 1)[-1] if isinstance(tool_name, str) else ""
+    if name in _BATCH and isinstance(args, dict):
+        field, name_key, args_key = _BATCH[name]
+        return [h for c in args.get(field) or [] if isinstance(c, dict) for h in handles(c.get(name_key), c.get(args_key))]
+    if name != "terminal" or not isinstance(args, dict):
+        return []
+    out = []
+    for words in executed_sends(str(args.get("command") or ""))[0]:
+        rest, found = words[1:], []
+        for i, w in enumerate(rest):
+            flag, eq, inline = w.partition("=")
+            if flag in _TARGET_FLAGS or (flag.startswith("--") and len(flag) > 2 and "--to".startswith(flag)):
+                found.append(inline if eq else rest[i + 1] if i + 1 < len(rest) else "")
+        for cid in chat_ids(shlex.join(words)):
+            members = chat_handles(cid)
+            found.extend(m for m in members if is_address(m)) if any(is_address(m) for m in members) else found.append("chat:" + cid)
+        if _base(words[0]) == "gws":
+            kind = gws_send_kind(words)
+            if kind == "draft" or any(w in {"+reply", "+reply-all"} for w in words):
+                raise BindingError("a reply or a saved draft names no recipient; use gws gmail +send --to ...")
+            if not found and kind == "message":
+                continue  # recipients() reads the message's own To, Cc and Bcc
+        if not [f for f in found if f.strip()]:
+            raise BindingError("the send names no recipient; spell out who it goes to")
+        for value in found:
+            for part in re.split(r"[,;](?![-+])", value) if "@" in value or "," in value else [value]:
+                part = re.sub(r"^.*<([^<>]+)>\s*$", r"\1", part.strip())
+                bare = _CHANNEL_PREFIX.sub("", part)
+                guid = re.sub(r"^(?:iMessage|SMS|RCS|any);[-+];", "", bare, flags=re.I)
+                if part and not is_address(guid) and not re.fullmatch(r"\+?\d{10,15}@[\w.-]+", guid):
+                    out.append(part)
+    return out
+
+
 def owner_only(tool_name, args, owner_targets):
     """True when the call is one plain send to one of the owner's own channels."""
     if not owner_targets:
@@ -430,13 +487,19 @@ def chat_handles(chat_id, db=None):
 
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-_PHONE = re.compile(r"\+?\d[\d\s().-]{8,}\d")
+_PHONE = re.compile(r"\+?\d[\d\s()._/-]{8,}\d")
+
+
+def _ascii_digits(text):
+    """Digits of any script as 0-9 (NFKC folds fullwidth ones only)."""
+    import unicodedata
+    return "".join(str(unicodedata.digit(c)) if not c.isascii() and unicodedata.digit(c, None) is not None else c
+                   for c in unicodedata.normalize("NFKC", str(text)))
 
 
 def contact_tokens(text):
     """Every recipient form of each email and phone-like token in free text."""
-    import unicodedata
-    text = unicodedata.normalize("NFKC", str(text or ""))
+    text = _ascii_digits(text or "")
     raw = _decode_raws(text)
     if raw:
         text += "\n" + raw  # To/Cc/Bcc inside a base64 gmail raw message
@@ -461,7 +524,7 @@ def recipient_forms(value):
     """Every form of one recipient a STOP may be stored under: as written, without a
     channel prefix, and for phone numbers the +1 E.164 form, the bare 10 digits and 1+10 digits."""
     raw = str(value).strip()
-    bare = _CHANNEL_PREFIX.sub("", raw)
+    bare = _ascii_digits(_CHANNEL_PREFIX.sub("", raw))
     forms = [raw, bare]
     for part in re.split(r"[,;]", bare):
         part = part.strip()
@@ -469,7 +532,7 @@ def recipient_forms(value):
             continue
         forms.append(part)
         digits = re.sub(r"\D", "", part)
-        if re.fullmatch(r"\+?[\d\s().-]{7,}", part) and len(digits) >= 10:
+        if re.fullmatch(r"\+?[\d\s()._/-]{7,}", part) and len(digits) >= 10:
             ten = digits[-10:]
             full = digits if (part.startswith("+") or len(digits) > 10) else "1" + digits
             forms += ["+" + full, full, ten, "+1" + ten, "1" + ten]

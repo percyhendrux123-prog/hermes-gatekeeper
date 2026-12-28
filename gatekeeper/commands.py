@@ -3,13 +3,14 @@ from datetime import datetime, timezone
 import json
 import shlex
 
-from . import consent, history
-from .storage import recipient_id
+from . import consent, history, suppression
+from .approval import handle_forms, recipient_forms
+from .storage import is_address, recipient_id
 from .wording import validate_variables
 
 USAGE = ("Usage: /gatekeeper [log [1-50] | optout <recipient> | "
          "consent <recipient> <channel> <source> <YYYY-MM-DD> <timezone|unknown> [region] | "
-         "revoke <recipient> <channel> | reply <recipient> <channel> [thread] | "
+         "link <handle> <number, email or nobody> | revoke <recipient> <channel> | reply <recipient> <channel> [thread] | "
          "variables <recipient> <channel> '<JSON object>']")
 
 
@@ -53,6 +54,12 @@ def command(service, raw="", *, platform="", source=None, **kwargs):
             if name == "optout" and len(args) == 1:
                 service.ledger.optout(db, args[0])
                 return "Gatekeeper: recipient suppressed. Approval and new consent cannot override suppression."
+            if name == "link" and len(args) == 2:
+                handle, person = args
+                if person != "nobody" and not is_address(person):
+                    raise ValueError("link a handle to a number or an email")
+                suppression.link(db, handle_forms(handle), [] if person == "nobody" else recipient_forms(person))
+                return "Gatekeeper: handle linked. A STOP on that person now covers it."
             if name == "consent" and len(args) in {5, 6}:
                 recipient, channel, origin, date, zone, *region = args
                 consent.record(db, recipient, channel, origin, date, "" if zone == "unknown" else zone, region[0] if region else "")

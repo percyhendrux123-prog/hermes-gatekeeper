@@ -181,8 +181,8 @@ def _ask(reason):
 
 
 def _from_directive(directive):
-    if not directive:
-        return None
+    if not directive or directive.get("action") == "modify":
+        return None  # a passed script; Claude Code offers no way to pin it without also approving the call
     message = directive.get("message", "Gatekeeper: held.").replace(" through Hermes", "")
     return _deny(message) if directive.get("action") == "block" else _ask(message)
 
@@ -209,11 +209,12 @@ def touches_records(tool, tool_input, directory):
     return False
 
 
-def _service(directory, policy, now):
+def _service(directory, policy, now, cwd=""):
     service = Gatekeeper(policy.settings, Ledger(connect_for(directory)), now=lambda: now,
                          config_error=policy.error)
     if os.path.lexists(os.path.join(directory, UNHEALTHY_FILE)):
         service.unhealthy.set()
+    service.session_cwd = lambda: cwd if isinstance(cwd, str) else ""  # relative scripts start in the event's folder
     return service
 
 
@@ -243,7 +244,7 @@ def pre_tool_use(event, directory, now=None):
     if mapped is None:
         return None
     now = now or datetime.now(timezone.utc)
-    service = _service(directory, policy, now)
+    service = _service(directory, policy, now, event.get("cwd"))
     name, args = mapped
     context = {"session_id": event.get("session_id", ""), "tool_call_id": event.get("tool_use_id", "")}
     if isinstance(args, SendTool):

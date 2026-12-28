@@ -1,6 +1,6 @@
 name: hermes-gatekeeper
 title: Gatekeeper
-version: "0.2.0"
+version: "0.3.0"
 description: "Deterministic owner-configured policy gates for recognized outbound messaging tool calls; other send-looking tools require owner approval."
 author: Deploy Axiom
 license: MIT
@@ -80,3 +80,15 @@ config_schema:
     type: list
     default: []
     description: "The owner's own channels (e.g. push, chat:<id>, a number). A send whose every executed recipient is on this list passes without an ask; the body is not inspected. Empty = none."
+  check_scripts:
+    type: bool
+    default: true
+    description: "Read the script files a command runs and judge their content. A script that can't be found or read is held. Turn off only when the terminal runs on another machine or in a container, where the gate can't see its files."
+  pin_scripts:
+    type: bool
+    default: true
+    description: "Put a hash check in front of a command that runs a script, so a file changed after the check does not run."
+  trusted_scripts:
+    type: dict
+    default: {}
+    description: "Your own scripts that may send, as {absolute path: sha256}. Only those exact bytes pass, and nothing they send is checked."

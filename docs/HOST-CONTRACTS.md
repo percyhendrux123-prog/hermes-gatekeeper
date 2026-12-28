@@ -34,8 +34,14 @@ agent sends is `terminal` running `hermes send …` / `imsg send …`, including
 through `handle_function_call`, which fires `pre_tool_call`). The following are not
 parsed: `cronjob_manage` delivery, `connectors__<app>__<tool>` connector tools,
 `mcp__<server>__<tool>` MCP tools (`mcp_<server>_<tool>` in older spelling), platform
-tools (Discord, A2A, …), UI automation, and a send made from inside a script
-(a script file on disk, or `subprocess` in `execute_code`).
+tools (Discord, A2A, …) and UI automation. Script files a command runs, and the code given to
+`execute_code`, are read and held when they send or can't be read.
+
+A passed command that runs a script comes back as `{"action": "modify", "args": {"command": ...}}`: the same
+command behind a SHA-256 check of the files that were read. Hermes merges it into the call
+(`hermes_cli/plugins.py`, `_get_pre_tool_call_directive_details`); other plugins' hooks still judge the original.
+The folder a relative path starts from is `workdir`, else the `cwd` the last terminal result reported for that
+session, else `ctx.session_cwd()`.
 
 Connector and MCP tool calls do fire `pre_tool_call` under those prefixed names
 (`tools/connectors/gateway/names.py`, `tools/mcp_tool_schema.py` in the Hermes source),

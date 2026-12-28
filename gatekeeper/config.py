@@ -28,6 +28,11 @@ class Settings:
     approval_ttl_hours: int = 24
     ask_command: str = ""
     owner_targets: tuple = ()
+    # program text: read script files a command runs, pin them by hash at run time, and
+    # the owner's own sending scripts, as {absolute path: sha256}.
+    check_scripts: bool = True
+    pin_scripts: bool = True
+    trusted_scripts: dict = field(default_factory=dict)
 
     @classmethod
     def parse(cls, data):
@@ -51,6 +56,12 @@ class Settings:
         if (not isinstance(result.owner_targets, (list, tuple)) or len(result.owner_targets) > 32 or
                 any(not isinstance(v, str) or not v.strip() or len(v) > 128 for v in result.owner_targets)):
             raise ValueError("invalid owner targets")
+        if type(result.check_scripts) is not bool or type(result.pin_scripts) is not bool:
+            raise ValueError("check_scripts and pin_scripts must be bool")
+        if not isinstance(result.trusted_scripts, dict) or len(result.trusted_scripts) > 256 or any(
+                not isinstance(p, str) or not p.startswith(("/", "~/")) or not isinstance(h, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", h) for p, h in result.trusted_scripts.items()):
+            raise ValueError("trusted_scripts maps an absolute path to its sha256")
         if result.mode not in ("enforce", "log"):
             raise ValueError("mode must be enforce or log")
         if type(result.escalate_unrecognized_sends) is not bool:

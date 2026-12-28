@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+- Text handed to an interpreter is worked out before it runs: variables, `eval`, pipes into a shell, `base64`, functions, loops and files written in the same command. What can't be read is held.
+- Script files are read, followed when they call each other, and pinned by SHA-256 so a file changed after the check does not run. New settings `check_scripts`, `pin_scripts` and `trusted_scripts`.
+- Programs that run other programs (`osascript`, `open --args`, `git` pagers and aliases, `man -P`, `less`, `at`, `crontab`, `entr`, `socat`, `nc`, `awk`, `make`, `npm run` and more) are judged by what they run. `shortcuts run` and Automator are held.
+- `execute_code`, `process_manage` input and `cronjob_manage` scripts get the same check.
+- `/gatekeeper link <handle> <number, email or nobody>`: an approved send to a handle needs to know whose it is, so a STOP on the person covers it. A Gmail reply, a saved draft or a send with no named recipient can no longer be released.
+- STOP matches numbers written with `_`, `/` or other scripts' digits.
+- Reading Gmail through `gws` from Python with a variable argument is no longer held.
+- New, optional: the send door (`send_door/`). The send login, the STOP list and the owner's yes live with another OS user.
+- **Before you upgrade:** scripts of yours that send are held until you add them to `trusted_scripts`, unless they only reach `owner_targets`. If your `terminal` runs in a container or on another machine, set `check_scripts: false`.
+
 ## 0.2.0
 
 - `mode: log` writes every decision and lets the call through; `enforce` stays the default.

@@ -367,8 +367,13 @@ def _py_list_may_send(node, code):
         return any(v is None for v in literal[1:]) and bool(CODE_MENTION.search(code)) or any(
             v is not None and (MENTION.search(v) or CODE_MENTION.search(v)) for v in literal)
     if program == "gws":
-        if any(v is None for v in literal[1:]):
-            return True  # gws with a variable: cannot rule out a send
+        words = [v for v in literal[1:] if v is None or not v.startswith("-")]
+        if any(v is None for v in words[:4]) and not (None not in words[:1] and words[0] != "gmail"):
+            # a variable where the service or the verb goes: cannot rule out a send. One in an
+            # option's value (users messages get --params <var>) leaves the verb readable.
+            return True
+        if None in literal[1:]:
+            return gws_send_kind(["gws"] + ["?" if v is None else v for v in literal[1:]]) is not None
         return gws_send_kind(["gws"] + literal[1:]) is not None
     i = 1
     while i < len(literal) and literal[i] is not None and literal[i].startswith("-"):

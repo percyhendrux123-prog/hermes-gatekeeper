@@ -40,6 +40,8 @@ def register(ctx):
         logger.warning("Gatekeeper policy settings are invalid; recognized sends stay blocked.")
         settings, config_error = defaults, True
     service = Gatekeeper(settings, Ledger(connect), config_error=config_error)
+    if callable(getattr(ctx, "session_cwd", None)):
+        service.session_cwd = ctx.session_cwd
     # No storage I/O at registration: its failure must not disable the gate.
     ctx.register_hook("pre_tool_call", service.before)
     ctx.register_hook("post_tool_call", service.after)
