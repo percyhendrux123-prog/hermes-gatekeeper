@@ -120,7 +120,7 @@ def _quote_aware_unsafe(command):
 
 
 def gws(command, tokens):
-    """``gws gmail`` sends (H86). Recipients must be literal and visible, else uninspectable.
+    """``gws gmail`` sends. Recipients must be literal and visible, else uninspectable.
 
     +send/+forward: --to/--cc/--bcc literals. users messages send: a literal --json body
     whose ``raw`` is the RFC 822 message; recipients from its To/Cc/Bcc headers.
@@ -188,7 +188,7 @@ def terminal(args):
         raise ValueError("invalid terminal input")
     try:
         if not executes_send(command):
-            return []  # H86: send words only as data (grep, quoted text, a heredoc to a file)
+            return []  # send words only as data (grep, quoted text, a heredoc to a file)
     except RecursionError:
         pass
     normalized = command.replace("\\\n", "")

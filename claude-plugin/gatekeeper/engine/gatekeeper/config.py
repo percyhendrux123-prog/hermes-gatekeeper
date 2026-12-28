@@ -1,5 +1,6 @@
 """Strict settings validation: a malformed policy must not weaken the gate."""
 from dataclasses import dataclass, field, fields
+import re
 
 from .quiet_hours import window
 from .suppression import KEYWORDS
@@ -18,6 +19,15 @@ class Settings:
     escalate_unrecognized_sends: bool = True
     extra_send_tool_patterns: tuple = ()
     allow_tools: tuple = ()
+    mode: str = "enforce"
+    # held sends may go once on an approver verdict in the shared ledger ("" = off),
+    # and sends to the owner's own channels need no ask (empty = none).
+    approvals_ledger: str = ""
+    approvals_key: str = ""
+    approver_profile: str = "default"
+    approval_ttl_hours: int = 24
+    ask_command: str = ""
+    owner_targets: tuple = ()
 
     @classmethod
     def parse(cls, data):
@@ -28,6 +38,21 @@ class Settings:
             raise ValueError("require_consent must be bool")
         if type(result.min_gap_seconds) is not int or not 0 <= result.min_gap_seconds <= 2678400:
             raise ValueError("invalid minimum gap")
+        if not isinstance(result.approvals_ledger, str) or len(result.approvals_ledger) > 512:
+            raise ValueError("invalid approvals ledger")
+        if not isinstance(result.approvals_key, str) or len(result.approvals_key) > 512:
+            raise ValueError("invalid approvals key path")
+        if not isinstance(result.ask_command, str) or len(result.ask_command) > 256 or not result.ask_command.isprintable():
+            raise ValueError("invalid ask command")
+        if not isinstance(result.approver_profile, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", result.approver_profile):
+            raise ValueError("invalid approver profile")
+        if type(result.approval_ttl_hours) is not int or not 1 <= result.approval_ttl_hours <= 168:
+            raise ValueError("approval_ttl_hours must be 1-168")
+        if (not isinstance(result.owner_targets, (list, tuple)) or len(result.owner_targets) > 32 or
+                any(not isinstance(v, str) or not v.strip() or len(v) > 128 for v in result.owner_targets)):
+            raise ValueError("invalid owner targets")
+        if result.mode not in ("enforce", "log"):
+            raise ValueError("mode must be enforce or log")
         if type(result.escalate_unrecognized_sends) is not bool:
             raise ValueError("escalate_unrecognized_sends must be bool")
         for values in (result.extra_send_tool_patterns, result.allow_tools):
@@ -51,4 +76,5 @@ class Settings:
         return cls(**{**data, "templates": tuple(result.templates),
                       "stop_keywords": tuple(v.upper() for v in result.stop_keywords),
                       "extra_send_tool_patterns": tuple(result.extra_send_tool_patterns),
-                      "allow_tools": tuple(result.allow_tools)})
+                      "allow_tools": tuple(result.allow_tools),
+                      "owner_targets": tuple(result.owner_targets)})

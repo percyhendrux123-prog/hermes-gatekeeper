@@ -267,7 +267,8 @@ def test_escalation_is_logged_with_rule_outcome_and_no_raw_content(service):
         assert len(row["body_hash"]) == 64
         assert db.execute("select count(*) from messages").fetchone()[0] == 0  # no thread reservation
     from pathlib import Path
-    raw = Path(service.ledger.connect().execute("pragma database_list").fetchone()[2]).read_bytes()
+    with closing(service.ledger.connect()) as db:
+        raw = Path(db.execute("pragma database_list").fetchone()[2]).read_bytes()
     assert body.encode() not in raw and b"+1-555-0199" not in raw
 
 

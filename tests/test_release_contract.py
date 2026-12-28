@@ -16,7 +16,7 @@ def test_manifest_and_catalog_match_runtime_registration(monkeypatch, tmp_path):
     load(monkeypatch, tmp_path).register(ctx)
     assert manifest["name"] == catalog["name"] == "hermes-gatekeeper"
     assert catalog["title"] == "Gatekeeper"
-    assert manifest["version"] == catalog["version"] == "0.1.0"
+    assert manifest["version"] == catalog["version"] == "0.2.0"
     assert manifest["requires_hermes"] == catalog["requires_hermes"] == ">=0.22.5"
     assert set(manifest["provides_hooks"]) == set(ctx.hooks) == set(catalog["capabilities"]["provides_hooks"])
     assert manifest["provides_tools"] == catalog["capabilities"]["provides_tools"] == []
@@ -34,7 +34,7 @@ def test_readme_disclosure_and_catalog_install_first():
     assert "not legal advice and not a compliance guarantee" in (ROOT / "CATALOG-ENTRY.yaml").read_text()
     assert "post_gateway_admission" in readme
     assert "not currently registered" in readme
-    assert "0.1.0" in (ROOT / "CHANGELOG.md").read_text()
+    assert "0.2.0" in (ROOT / "CHANGELOG.md").read_text()
     assert "Deploy Axiom" in (ROOT / "LICENSE").read_text()
 
 

@@ -4,7 +4,7 @@ import json
 import logging
 from threading import Event
 
-from . import consent, double_text, escalate, history, quiet_hours, suppression, wording
+from . import approval, consent, double_text, escalate, history, quiet_hours, suppression, wording
 from .classify import classify, Uninspectable
 from .storage import body_hash
 
@@ -34,6 +34,7 @@ class Gatekeeper:
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.config_error = config_error
         self.unhealthy = Event()
+        self.released = set()
 
     def evaluate(self, db, send, now):
         hard = (suppression.check(db, send.recipient) or
@@ -81,10 +82,101 @@ class Gatekeeper:
         return {"action": "approve", "message": escalate.reason(tool_name, label), "rule_key": "gatekeeper:" + key}
 
     def before(self, tool_name="", args=None, **kwargs):
+        result = self.decide(tool_name, args, **kwargs)
+        if result is None or getattr(self.settings, "mode", "enforce") != "log":
+            return result
+        self.shadow(tool_name, result)
+        return None
+
+    def shadow(self, tool_name, result):
+        """Log mode: record the would-be directive (rule names and tool name only, no args)."""
+        try:
+            from plugins.plugin_storage import plugin_data_dir
+            path = plugin_data_dir("hermes-gatekeeper") / "shadow.jsonl"
+            line = json.dumps({"ts": self.now().isoformat(), "tool": escalate.safe_name(tool_name),
+                               "would": result.get("action"), "reason": result.get("message", "")[:300]},
+                              sort_keys=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except Exception:
+            logger.warning("Gatekeeper log mode could not write shadow.jsonl; ledger row still stands.")
+
+    def _released_key(self, tool_name, args):
+        return body_hash(json.dumps([tool_name, args], sort_keys=True, ensure_ascii=True, default=str))
+
+    def _pass_released(self, tool_name, args):
+        # after() must not read a released uninspectable send as a broken gate.
+        try:
+            self.released.add(self._released_key(tool_name, args))
+        except Exception:
+            pass
+        return None
+
+    def release(self, tool_name, args, rules):
+        """A held send goes once on an approval (or to the owner's own channel); else the
+        block message tells the agent how to ask. Never called for a suppression (STOP).
+        Log mode reports what would happen without consuming an approval."""
+        s = self.settings
+        consume = getattr(s, "mode", "enforce") != "log"
+        try:
+            if approval.owner_only(tool_name, args, getattr(s, "owner_targets", ())):
+                with self.ledger.transaction() as db:
+                    self.ledger.log(db, "owner", "owner", "", json.dumps([tool_name, args], sort_keys=True, default=str),
+                                    "owner_channel", "pass", self.now().timestamp())
+                return self._pass_released(tool_name, args)
+        except Exception:
+            logger.warning("Gatekeeper owner-channel check failed; the send stays held.")
+        if not getattr(s, "approvals_ledger", ""):
+            return directive("block", rules)
+        try:
+            key = approval.send_key(tool_name, args)
+        except approval.BindingError as exc:
+            return {"action": "block", "message": "Gatekeeper: " + ", ".join(sorted(set(rules))) +
+                    f". Send blocked. No approval can bind to it: {exc}."}
+        except Exception:
+            return directive("block", rules)
+        try:
+            sign_key = approval.load_key(getattr(s, "approvals_key", ""))
+            asks = approval.find_approvals(s.approvals_ledger, key, approver=s.approver_profile,
+                                           ttl_hours=s.approval_ttl_hours, now=self.now().timestamp(),
+                                           sign_key=sign_key)
+            if asks:
+                with self.ledger.transaction() as db:
+                    # an approval never overrides a STOP, terminal sends included.
+                    named = approval.recipients(tool_name, args)
+                    if "uninspectable" in rules and not named:
+                        return {"action": "block", "message": "Gatekeeper: uninspectable. Send blocked. The call names no "
+                                "recipient, so STOP cannot be checked and no approval can release it."}
+                    for who in named:
+                        try:
+                            stopped = suppression.check(db, who)
+                        except ValueError:
+                            continue  # one written form the store cannot key; its other forms are checked
+                        if stopped:
+                            return directive("block", ["suppressed"])
+                    for ask_id in asks:  # a used approval never shadows a newer one
+                        if db.execute("SELECT 1 FROM approval_uses WHERE ask_id=?", (ask_id,)).fetchone():
+                            continue
+                        if consume:
+                            db.execute("INSERT INTO approval_uses (ask_id, send_key, at) VALUES (?,?,?)",
+                                       (ask_id, key, self.now().timestamp()))
+                        self.ledger.log(db, "approved", ask_id, "", json.dumps([tool_name, args], sort_keys=True,
+                                                                               default=str),
+                                        "approved:" + ask_id, "pass", self.now().timestamp())
+                        return self._pass_released(tool_name, args)
+        except Exception:
+            logger.warning("Gatekeeper approval lookup failed; the send stays held.")
+        return {"action": "block", "message": approval.ask_hint(key, ", ".join(sorted(set(rules))),
+                                                               getattr(s, "ask_command", ""))}
+
+    def decide(self, tool_name="", args=None, **kwargs):
         try:
             sends = classify(tool_name, args)
         except Uninspectable:
-            return self.error("uninspectable", tool_name, args)
+            result = self.release(tool_name, args, ["uninspectable"])
+            if result is not None:
+                self.error("uninspectable", tool_name, args)
+            return result
         except Exception:
             return self.error("gate_error", tool_name, args)
         if not sends:
@@ -104,7 +196,10 @@ class Gatekeeper:
                     if outcome != "block" and tool_name.rsplit(".", 1)[-1] in {"send_message", "terminal"}:
                         history.reserve(db, send.recipient, send.channel, send.thread, at=now.timestamp(),
                                         call_key=key, decision=decision)
-            return directive(outcome, [r[1] for rules in evaluations for r in rules if r[0] != "pass"], key)
+            reasons = [r[1] for rules in evaluations for r in rules if r[0] != "pass"]
+            if outcome == "block" and "suppressed" not in reasons:
+                return self.release(tool_name, args, reasons)
+            return directive(outcome, reasons, key)
         except Exception:
             return self.error("gate_error", tool_name, args)
 
@@ -133,6 +228,13 @@ class Gatekeeper:
                 with self.ledger.transaction() as db:
                     history.finish(db, call_key(tool_name, args, kwargs), state, at=self.now().timestamp())
         except Uninspectable:
+            try:
+                released = self._released_key(tool_name, args) in self.released
+                self.released.discard(self._released_key(tool_name, args))
+            except Exception:
+                released = False
+            if released:
+                return None
             if status != "blocked":
                 self.unhealthy.set()
                 logger.warning("Gatekeeper observed an uninspectable send outcome; further sends are blocked.")
