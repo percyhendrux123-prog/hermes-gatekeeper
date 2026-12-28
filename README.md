@@ -358,6 +358,11 @@ Off unless you set both `approvals_ledger` and `approvals_key`. The
    approver was shown this exact command and these exact message files, is at
    most `approval_ttl_hours` old and has not been used by any profile. Then the identical command runs once.
    The send has to be the whole command: no `cd ... &&`, loop, pipe or batch with it.
+   A signed no is final, also after a yes.
+
+A **standing approval** lets one kind of send through without a new question each time. It counts only while your own signed
+yes to that exact rule is in the ledger, you haven't taken it back with `no ASK-...`, its end date hasn't passed, and the command is the
+rule's word for word. Only a `<file>` or `<text>` word may differ. Front-desk checks how often and when it may be used. STOP still beats it.
 
 The approver cannot approve its own ask; the one exception is an ask filed by a kanban worker
 that front-desk marked `self_approved`. A send with a variable, a pipe, a relative path or any other
@@ -366,7 +371,7 @@ reply, a saved draft, a send to a default channel).
 STOP is checked again before release, on every number and address in the command and its body files.
 For a chat (`imsg --chat-id`, `--chat-guid`, `--chat-identifier`) that means reading who is in it from the
 Messages database; if one member can't be named by number or email, the send stays blocked. A message file has to be inside double
-quotes, `"$(cat /abs/file)"`, and can't start with `-`. Anyone who can read the key file can sign an approval, so keep it
+quotes, `"$(cat /abs/file)"`, and can't start with `-`. A file with `MEDIA:` in it is refused, because that line attaches another file. Anyone who can read the key file can sign an approval, so keep it
 0600 and away from agents; Gatekeeper refuses a key that others can read.
 
 `ask_command` replaces the tool name in the block message with a command of your own, for profiles

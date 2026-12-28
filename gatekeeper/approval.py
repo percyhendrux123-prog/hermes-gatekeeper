@@ -28,6 +28,7 @@ import os
 import re
 import shlex
 import time
+from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 
 from .storage import is_address
@@ -45,6 +46,8 @@ _FILE_LONG = ("--file", "--upload", "--attachment", "--attach", "--body-file")
 _MEDIA = re.compile(r"MEDIA:", re.I)
 _KNOWN_LONG = {"--body", "--text", "--to", "--cc", "--bcc", "--subject", "--from", "--chat-id", "--service",
                "--format", "--json", "--profile", "--quiet", "--html", "--thread-id", "--message-id"}
+# The row format shared with front-desk. Both sides carry the number, so a switch can refuse a pair that differs.
+APPROVALS_CONTRACT = 2
 MAX_FILE = 4 * 1024 * 1024
 MAX_COMMAND = 20_000
 MAX_SCAN = 1024 * 1024  # text searched for numbers and addresses
@@ -171,6 +174,8 @@ def body_files(command, cwd=None):
                 text = fh.read(MAX_FILE).decode("utf-8", "replace")
         except OSError:
             continue
+        if _MEDIA.search(text):
+            raise BindingError(f"the file {written} has MEDIA: in it, which attaches another file; attach that with --file /abs/file")
         if re.search(r"[\"']raw[\"']\s*:", text) and _decode_raws(text) is None:
             raise BindingError(f"raw message in {written} cannot be decoded; use gws gmail +send --to ...")
     return out
@@ -249,12 +254,19 @@ def exact(tool_name, args):
     return f"{args.get('target')}\n{args.get('message')}".strip()
 
 
+class Covered(tuple):
+    """What an approval has to cover, with the command itself for a standing approval's word-for-word check."""
+    command = None
+
+
 def covered(tool_name, args):
     """(sha256 of that text, {file: sha256}) as front-desk puts them in the signed verdict."""
     files = {}
     if tool_name.rsplit(".", 1)[-1] == "terminal":
         files = {written.lstrip("@"): digest for written, digest in body_files(args["command"])}
-    return hashlib.sha256(exact(tool_name, args).encode("utf-8")).hexdigest(), files
+    out = Covered((hashlib.sha256(exact(tool_name, args).encode("utf-8")).hexdigest(), files))
+    out.command = args["command"] if tool_name.rsplit(".", 1)[-1] == "terminal" else None
+    return out
 
 
 def send_key(tool_name, args, cwd=None):
@@ -643,7 +655,7 @@ def _rows(path):
         for raw in handle:
             try:
                 row = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(row, dict):
                 rows.append(row)
@@ -696,6 +708,47 @@ def says_yes(quote, ask_id):
     return said.get(ask_id.upper()) == "yes"
 
 
+def standing_sha256(rule):
+    return hashlib.sha256(json.dumps(rule, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def fits_rule(command, words):
+    """Is this the command of a standing approval, word for word? Only two words may differ: ``<file>``, a plain
+    absolute path, and ``<text>``, one word that can't be read as an option."""
+    try:
+        said = shlex.split(command)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    if not isinstance(words, list) or not words or not all(isinstance(w, str) and w for w in words) or words[0] in {"<file>", "<text>"}:
+        return False
+    return len(said) == len(words) and all(
+        bool(_PATH_OK.fullmatch(w)) and "/../" not in w + "/" if rule == "<file>" else bool(w.strip()) and not w.startswith("-") if rule == "<text>"
+        else w == rule for w, rule in zip(said, words))
+
+
+def stands(verdict, answers, refused, command, now):
+    """A send under a standing approval: the owner said yes to this exact rule, has not taken it back, it hasn't
+    run out, and the command is the rule's. How often and when it may be used is front-desk's part."""
+    rule_ask = verdict.get("standing_ask")
+    answer = answers.get(rule_ask) if isinstance(rule_ask, str) else None
+    if not answer or rule_ask.upper() in refused or verdict.get("by") != "standing":
+        return False
+    rule = answer.get("standing")
+    if (answer.get("row"), answer.get("by"), answer.get("verdict"), answer.get("class")) != ("owner_answer", "owner", "approve", "rules") \
+            or not says_yes(answer.get("quote"), rule_ask) or not isinstance(rule, dict) or rule.get("class") != "send":
+        return False
+    digest = standing_sha256(rule)
+    if digest != answer.get("standing_sha256") or digest != verdict.get("standing_sha256") or not rule.get("standing") \
+            or rule["standing"] != verdict.get("standing"):
+        return False
+    try:
+        if datetime.fromtimestamp(now).date() > date.fromisoformat(rule["ends"]) or float(answer["t"]) > float(verdict["t"]):
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return fits_rule(command, rule.get("command"))
+
+
 def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=None, sign_key=None, covers=None):
     """Ask ids with a live, signed approve for this send_key, oldest first (pure read).
 
@@ -706,11 +759,13 @@ def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=No
     if sign_key is None:
         return []
     marker = "send_key:" + key
-    verdicts, answers = {}, {}
+    verdicts, answers, refused = {}, {}, set()
     for row in _rows(ledger_path):
         kind, ask_id = row.get("row"), row.get("ask_id")
         if not isinstance(ask_id, str) or not isinstance(kind, str) or not _signed(row, sign_key):
             continue
+        if row.get("verdict") == "refuse":  # a no is final, whoever signed it and whenever it came
+            refused.add(ask_id.upper())
         # The owner's answer row is named for him: ``owner_answer`` by ``owner`` (a renamed owner,
         # ``<name>_answer`` by ``<name>``, reads the same). The signature is what makes it count.
         if kind != "verdict" and not (kind.endswith("_answer") and row.get("by") == kind[:-7]):
@@ -719,13 +774,18 @@ def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=No
         bucket.setdefault(ask_id, row)
     found = []
     for ask_id, verdict in verdicts.items():
-        if verdict.get("by") != approver or verdict.get("class") != "send":
+        standing = verdict.get("verdict") == "standing"
+        if ask_id.upper() in refused or verdict.get("class") != "send" or not standing and verdict.get("by") != approver:
             continue  # only the approver profile's verdicts on send asks count
         if marker not in [str(k) for k in verdict.get("send_keys") or []]:
             continue
         if covers is not None and (verdict.get("command_sha256"), verdict.get("files")) != tuple(covers):
             continue  # the approver read something else, whatever the title said
-        if verdict.get("verdict") == "approve":
+        if standing:
+            if not stands(verdict, answers, refused, getattr(covers, "command", None), now):
+                continue
+            granted = float(verdict.get("t") or 0)
+        elif verdict.get("verdict") == "approve":
             if any(k.endswith("_item") and v for k, v in verdict.items()):
                 continue  # an item on the owner's own list (``owner_item``) needs his answer
             if verdict.get("from") == approver and not (verdict.get("self_approved") is True
