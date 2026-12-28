@@ -1,9 +1,10 @@
 """Local-human administration only; never registered as an agent tool."""
 from datetime import datetime, timezone
 import json
+import re
 import shlex
 
-from . import consent, history, suppression
+from . import consent, history, stoplist, suppression
 from .approval import handle_forms, recipient_forms
 from .storage import is_address, recipient_id
 from .wording import validate_variables
@@ -29,12 +30,26 @@ def _local_context(platform, source):
     return getattr(origin, "value", origin) == "local"
 
 
+def optout(service, who):
+    """Never says somebody is stopped when the text matches nobody."""
+    if not is_address(who) and (not who.strip() or re.search(r"[\s,;<>\"]", who) or re.match(r"chat(?:-\w+)?:", who, re.I)):
+        return "Gatekeeper: that is not one person. Name them by number, email or handle, one at a time. Nobody was suppressed."
+    try:
+        service.optout(who, "owner")
+    except stoplist.Unreadable:
+        return ("Gatekeeper: saved in this profile. The shared STOP list can't be read or added to, so other profiles and "
+                "scripts don't have it yet. This profile sends nothing until the list works, then adds it by itself.")
+    return "Gatekeeper: recipient suppressed. Approval and new consent cannot override suppression."
+
+
 def command(service, raw="", *, platform="", source=None, **kwargs):
     # Public calling-session keywords (plugin developer guide, slash commands).
     if not _local_context(platform, source):
         return "Only the local owner at a Hermes terminal or desktop can use Gatekeeper commands."
     try:
         parts = shlex.split(raw)
+        if len(parts) == 2 and parts[0] == "optout":
+            return optout(service, parts[1])
         with service.ledger.transaction() as db:
             if not parts:
                 counts = {table: db.execute("SELECT count(*) FROM " + table).fetchone()[0]
@@ -51,9 +66,6 @@ def command(service, raw="", *, platform="", source=None, **kwargs):
                 rows = db.execute("SELECT * FROM decisions ORDER BY id DESC LIMIT ?", (count,)).fetchall()
                 return "\n".join(f"{datetime.fromtimestamp(r['at'], timezone.utc).isoformat()} | {r['channel']} | "
                                  f"{r['recipient_id'][:12]} | {r['rule']} | {r['outcome']}" for r in rows) or "No decisions yet."
-            if name == "optout" and len(args) == 1:
-                service.optout(db, args[0], "owner")
-                return "Gatekeeper: recipient suppressed. Approval and new consent cannot override suppression."
             if name == "link" and len(args) == 2:
                 handle, person = args
                 if person != "nobody" and not is_address(person):

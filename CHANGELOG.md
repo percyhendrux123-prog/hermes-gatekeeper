@@ -3,12 +3,15 @@
 ## 0.3.0
 
 - Text handed to an interpreter is worked out before it runs: variables, `eval`, pipes into a shell, `base64`, functions, loops and files written in the same command. What can't be read is held.
-- Script files are read, followed when they call each other, and pinned by SHA-256 so a file changed after the check does not run. New settings `unread_programs`, `check_scripts`, `pin_scripts` and `trusted_scripts`.
+- Script files are read, followed when they call each other, and pinned by SHA-256 so a file changed before the command starts does not run. A script that another step of the same command can change is held. New settings `unread_programs`, `check_scripts`, `pin_scripts` and `trusted_scripts`.
 - Programs that run other programs (`osascript`, `open --args`, `git` pagers and aliases, `man -P`, `less`, `at`, `crontab`, `entr`, `socat`, `nc`, `awk`, `make`, `npm run` and more) are judged by what they run. `shortcuts run` and Automator are held.
 - `execute_code`, `process_manage` input and `cronjob_manage` scripts get the same check.
 - `/gatekeeper link <handle> <number, email or nobody>`: an approved send to a handle needs to know whose it is, so a STOP on the person covers it. A Gmail reply, a saved draft or a send with no named recipient can no longer be released.
 - STOP matches a number however it is written (with or without `+1`, dots, `_`, `/`, other scripts' digits), on plain sends too, and covers everyone in a chat named by `--chat-id`, `--chat-guid` or `--chat-identifier`, quoted or not.
-- `stop_list`: one STOP list shared by every profile, the send door and your own scripts.
+- `stop_list`: one STOP list shared by every profile, the send door and your own scripts. A STOP is saved in the profile first, then shared. `python3 -m gatekeeper.stoplist check` says ok only for a person or chat it can fully name; `export` copies the STOPs a profile already holds.
+- `python3 -m gatekeeper.hashes <script>` lists every file a trusted script uses; each needs its own line.
+- Reading one call is limited to 8 seconds, 300 project files and 8 MB of expanded text. Past that the call is held.
+- A venv made and used in one command is no longer held.
 - An approval counts only for the exact command and message files the approver was shown (needs front-desk 0.5.0), once across all profiles, and only when the send is the whole command. Batches can't be approved. After a missed STOP nothing is released.
 - Long message files are checked in linear time.
 - Reading Gmail through `gws` from Python with a variable argument is no longer held.

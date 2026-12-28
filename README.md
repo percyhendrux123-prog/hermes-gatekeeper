@@ -144,9 +144,15 @@ transport, background job or core override.
   `socat`, `nc -e`, `open --args`, `tar`, `vim`, `make`, `npm run` and more. `shortcuts run`, Automator
   and hooks from a custom git folder are held, because there is nothing to read.
 * **Script files** are opened read-only and judged by their content, up to 512 KB, and followed through
-  4 levels of scripts and 60 imported project files. A script that is missing, larger, or reached through a link out of its folder is held.
+  4 levels of scripts and 300 imported project files. A script that is missing, larger, has zero bytes in it, uses
+  more files than that, or is reached through a link out of its folder is held. So is a call that takes more than 8 seconds to read.
   A script that passes is pinned: the command runs behind a `sha256sum` (or `shasum`) check, so a file
-  changed after it was read does not run. Files on another machine or in a container can't be read; `ssh`
+  changed before the command starts does not run.
+* **A script that a step in the same command can change is held**, because that step runs after the check: an edit,
+  `git pull`, an unpacked archive, a program that writes files, also in a loop or in the background. Run that step first, on its own,
+  then the script. The gate can't see a different program that changes the file while the command is running, or
+  code that hides which file it writes. The send door covers both.
+* Files on another machine or in a container can't be read; `ssh`
   commands are judged by their text only.
 * **Your own sending scripts** need a line in `trusted_scripts`, or they are held. A script that only
   reaches a channel on `owner_targets` passes.
@@ -195,6 +201,7 @@ known identity. `require_consent: true` blocks unrecorded alternate addresses.
 | A blocked send with a signed approval for that exact command, read by the approver | passes **once** across all profiles; never past a STOP, never after a missed STOP |
 | An approved send to a handle nobody linked to a person | **block** (`unmatched_recipient`) |
 | Program text or a script that sends, or that can't be read | **block** (`unread_program`); no approval releases it |
+| The shared STOP list can't be read or added to | **block** (`stop_list_unreadable`); no approval releases it |
 | Invalid settings, unreadable/corrupt storage, log failure or evaluation error | **block** recognized sends |
 
 `block` outranks `approve`. The default permitted window is **08:00 inclusive to
@@ -247,7 +254,7 @@ but removes consent. New consent never removes suppression. V1 deliberately has
 **no unsuppress command and no approval override** for an optout.
 
 `link` says whose handle that is. A STOP on that number or email then covers the handle too, whichever
-came first. `nobody` means you checked it: your own group, a bot, a channel.
+came first. `nobody` means you checked it: your own group, a bot, a channel. One link covers a group's topics.
 
 `reply` is the owner's attestation that a reply was actually observed in that
 recipient/channel/thread. It also settles that thread's uncertain pending sends;
@@ -289,15 +296,29 @@ trusted_scripts:
 
 * `trusted_scripts` lists your own scripts that may send, with the SHA-256 of each
   (`shasum -a 256 <file>`). Only those exact bytes pass, and what they send is not checked. Update the
-  hash when you edit the script.
+  hash when you edit the script. Every project file it imports, sources or runs needs its own line, or the script is held.
+  From the plugin's folder, `python3 -m gatekeeper.hashes <script>` prints all of them. Don't list a script that runs
+  whatever it is given, and note that installed packages it imports are not checked.
 * `stop_list` is one STOP list for everything that sends. Without it, each profile keeps its own, and a
-  script that sends by itself reads none. Make it once
-  (`python3 -m gatekeeper.stoplist new ~/.hermes/stop-list.jsonl`), set the path in every profile, and have your
-  own scripts run `python3 -m gatekeeper.stoplist check <list> <who>` (or `chat-id:72`) and go on only when it
-  exits 0. It holds hashes, no names or numbers. If the list can't be read, nothing is sent.
+  script that sends by itself reads none. Make it once, set the path in every profile, and have your own scripts ask
+  it before they send. The commands run from the plugin's folder:
+
+  ```sh
+  cd ~/.hermes/plugins/hermes-gatekeeper
+  python3 -m gatekeeper.stoplist new ~/.hermes/stop-list.jsonl
+  python3 -m gatekeeper.stoplist export ~/.hermes/stop-list.jsonl <data.db of each profile>
+  python3 -m gatekeeper.stoplist check ~/.hermes/stop-list.jsonl +1-202-555-0100   # or chat-id:72
+  ```
+
+  `check` exits 0 and prints `ok` only when it is sure: a whole number, an email, or a chat whose every member it can
+  name, and no STOP. It exits 3 for a STOP and 2 when it can't tell (a name, a handle, a WhatsApp address, two people in
+  one argument, a damaged list). Send only at 0. A Telegram id is 3 or 2, never 0. The list holds hashes, no names or numbers.
+  A profile saves a STOP in its own record first. If the list can't be read or added to, Gatekeeper holds every send it
+  checks and says so, and adds the STOP as soon as it can. Sends to `owner_targets` and from `trusted_scripts` still go.
 * `unread_programs: log` lets text the gate can't read run, and writes it to the decision log as
-  `unread_program`. In a week of our own agents' work about 1 terminal call in 100 was held for that reason
-  and was harmless, so start with `log`, look, then `hold`. A send the gate can see is held either way.
+  `unread_program`. In four days of our own agents' work about 1 terminal call in 20 would have been held for that reason,
+  mostly edit-a-script-then-run-it in one command, so start with `log`, look, then `hold`. The agent gets past it by running the two
+  steps as two calls. A send the gate can see is held either way.
 * `check_scripts: false` stops reading script files. Use it only when the `terminal` tool runs in a
   container or on another machine, where the gate would look at the wrong disk. `pin_scripts: false`
   leaves out the hash check in front of the command.
@@ -333,7 +354,7 @@ Off unless you set both `approvals_ledger` and `approvals_key`. The
    directory and the bytes of every body file it names.
 2. The agent asks for approval with that key. The profile named in `approver_profile` approves or
    refuses, or passes the question to you.
-3. An approval counts only if its row is signed with the key file, names this `send_key`, says the
+3. An approval counts only if its row is signed with the key file (your own answer has to be a line that names the ask, `yes ASK-1a2b3c4d`), names this `send_key`, says the
    approver was shown this exact command and these exact message files, is at
    most `approval_ttl_hours` old and has not been used by any profile. Then the identical command runs once.
    The send has to be the whole command: no `cd ... &&`, loop, pipe or batch with it.
@@ -344,7 +365,8 @@ part Gatekeeper cannot pin down can't be approved, and neither can one that name
 reply, a saved draft, a send to a default channel).
 STOP is checked again before release, on every number and address in the command and its body files.
 For a chat (`imsg --chat-id`, `--chat-guid`, `--chat-identifier`) that means reading who is in it from the
-Messages database; if nobody can be read, the send stays blocked. Anyone who can read the key file can sign an approval, so keep it
+Messages database; if one member can't be named by number or email, the send stays blocked. A message file has to be inside double
+quotes, `"$(cat /abs/file)"`, and can't start with `-`. Anyone who can read the key file can sign an approval, so keep it
 0600 and away from agents; Gatekeeper refuses a key that others can read.
 
 `ask_command` replaces the tool name in the block message with a command of your own, for profiles

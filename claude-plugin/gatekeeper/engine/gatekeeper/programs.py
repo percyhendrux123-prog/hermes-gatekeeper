@@ -20,13 +20,26 @@ import plistlib
 import re
 import shutil
 import stat
+import sys
+import time
 
 from .shellscan import CODE_MENTION, EXEC_PRIMITIVE, MENTION, _is_send_words, _py_aliases, code_executes_send, python_executes_send
 from .shellwords import UNKNOWN as U, Unparsed, ansi_c, lex
+from .writes import Changed, Writes
 
 SEND = "it runs a send inside other program text"
 TEXT = "it runs program text the gate cannot read (from a variable, stdin, an encoding or a download)"
-MISSING = "it runs a script the gate cannot find or read; use an absolute path to an existing file"
+MISSING = ("it runs a script the gate cannot find or read; use an absolute path to an existing file. If this command makes the "
+           "script, run that step first, on its own")
+NUL = "it runs a file with zero bytes in it that is not a program; the gate cannot tell what a shell would make of it"
+CHANGED = "a step in this command can change a script it runs; run that step first, on its own, then run the script"
+SLOW = "it takes too long to read everything it runs"
+GROWS = "it builds more text than the gate will follow"
+MANY = "it uses more files than the gate reads"
+UNLISTED = ("a script on trusted_scripts uses a file that is not on it, or that was changed; python3 -m gatekeeper.hashes <script> "
+            "lists every file it needs")
+# These hold wherever they come up. Others are dropped in code that only might run.
+FIRM = {SEND, NUL, CHANGED, SLOW, GROWS, MANY, UNLISTED}
 LARGE = "it runs a script that is too large to check"
 LINK = "it runs a script through a link that leaves its folder"
 DEEP = "it runs scripts that call scripts too many levels deep"
@@ -36,7 +49,12 @@ MAX_SCRIPT = 512 * 1024
 MAX_LEVELS = 4
 MAX_FILES = 400
 MAX_BYTES = 16 * 1024 * 1024
-MAX_MODULES = 60
+MAX_MODULES = 300
+MAX_VALUE = 64 * 1024           # one variable, array or argument list; longer is unreadable
+MAX_TEXT = 8 * 1024 * 1024      # everything one command expands to
+MAX_WORD = 1024 * 1024          # one word with values in it
+MAX_TRIM = 4096                 # ${a%pattern} is worked out up to here
+SECONDS = 8.0                   # for one tool call; the host drops a hook after 30
 MAX_STEPS = 20_000
 MAX_CHOICES = 20
 
@@ -88,6 +106,9 @@ GIT_VALUES = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-pat
 SAFE_ENV = {"HOME", "USER", "LOGNAME", "TMPDIR", "SHELL"}
 # A call that starts a program, with its first argument written out: system("..."), execSync('...').
 RUNS_SHELL = re.compile(r"""\b(?:system|exec|execSync|execFile\w*|spawn\w*|popen\w*|shell_exec|passthru|proc_open)\s*\(?\s*(["'`])((?:(?!\1)[^\\\n]|\\.){2,2000})\1""")
+# The same in languages the shared list of process calls doesn't name.
+OTHER_EXEC = re.compile(r"\bos/exec\b|\bProcess\s*\(|\bNSTask\b|\bposix_spawn|\bos\.execute\b|\bio\.popen\b|\bshell_exec\b|\bpassthru\b|\bproc_open\b|"
+                        r"\bpopen\d?\b|\.execute\s*\(|\bsystem2?\s*\(?|\bIO\.popen\b|\bOpen3\b|`")
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "fi", "done", "esac", "time"}
 EVAL_TOOLS = re.compile(r"(?:\S*/)?(?:brew shellenv|ssh-agent(?: -[sc])?|dircolors(?: -b)?|direnv (?:hook|export) \w+|"
                         r"(?:pyenv|rbenv|nodenv|jenv) init[\w -]*|fnm env[\w -]*|conda shell\.\w+ hook|"
@@ -97,6 +118,8 @@ QUIET = {"cd", "pushd", "popd", "export", "unset", "set", "shopt", "true", "fals
          "chmod", "local", "declare", "typeset", "readonly", "sleep", ":", "wait", "trap", "source", "."}
 SYSTEM = ("/usr/", "/bin/", "/sbin/", "/opt/", "/System/", "/Library/", "/Applications/", "/nix/")
 _TEMP = "/\ue001mktemp/"
+# Settings that give an interpreter other code to load.
+CODE_ENV = {"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "NODE_PATH", "RUBYLIB", "RUBYOPT", "PERL5LIB", "PERL5OPT"}
 
 
 class Hold(Exception):
@@ -120,15 +143,42 @@ class Choice(list):
     """The values a loop variable takes."""
 
 
+def program(data):
+    """Is this the start of a compiled program? A few magic letters are not enough: a shell runs what the system won't."""
+    if data[:4] == b"\x7fELF" and len(data) >= 52:
+        order = {1: "little", 2: "big"}.get(data[5])
+        return bool(order) and data[4] in (1, 2) and data[6] == 1 and int.from_bytes(data[16:18], order) in (2, 3)
+    if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") and len(data) >= 28:
+        return int.from_bytes(data[12:16], "little") == 2 and int.from_bytes(data[16:20], "little") > 0
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+        return 0 < int.from_bytes(data[4:8], "big") < 20  # a Java class has its version there, 45 or more
+    return False
+
+
+def first(path, size):
+    """The first bytes of a regular file, b"" for anything else. Never waits for a pipe."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        return os.read(fd, size) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+    finally:
+        os.close(fd)
+
+
 class Shared:
-    def __init__(self, trusted, path):
+    def __init__(self, trusted, path, until=None):
+        self.until = until or time.monotonic() + SECONDS
+        self.expanded = 0
+        self.ran, self.loops, self.background, self.loose = {}, 0, False, set()
+        self.reading = []  # program code being read: (text, the words it was given, is it written in the command)
+        self.own = set()  # files a trusted script made itself
+        self.venvs, self.vouched, self.listing, self.code_env = set(), set(), None, False
         self.read_scripts = True
         self.owner = None  # says whether a send goes only to the owner's own channel
         self.files, self.pins, self.notes = {}, {}, []
         self.trusted, self.path = dict(trusted or {}), path
         self.steps = self.reads = self.read_bytes = self.temps = 0
         self.edits, self.modules = [], set()
-        self.rewritten = []  # folders where this command unpacked or patched files the gate can't name
+        self.rewritten = []  # folders where this command may have changed files the gate can't name
         self.stack = []
 
 
@@ -137,10 +187,12 @@ def base(word):
     return re.sub(r"[\d.]+$", "", name) if re.match(r"(?:python|pypy|ruby|perl|php|lua|tclsh)[\d.]+$", name) else name
 
 
-class Scan:
-    def __init__(self, cwd="", *, shared=None, variables=None, positional=None, trusted=None, path=None, remote=False, level=0):
+class Scan(Writes):
+    vouch = False  # reading a script on trusted_scripts: only for the files it uses
+
+    def __init__(self, cwd="", *, shared=None, variables=None, positional=None, trusted=None, path=None, remote=False, level=0, until=None):
         self.cwd = cwd or None
-        self.shared = shared or Shared(trusted, path or os.environ.get("PATH", os.defpath))
+        self.shared = shared or Shared(trusted, path or os.environ.get("PATH", os.defpath), until)
         self.vars = dict(variables or {})
         self.positional = positional  # None: unknown; else [name, arg1, ...]
         self.remote, self.level = remote, level
@@ -148,14 +200,35 @@ class Scan:
         self.names, self.constants = (set(), {}), {}  # of the Python code being read
         self.name_only = False  # the program word was one quoted value
         self.edited = None  # set when the last command printed an edited copy of known text
+        self.here = ""  # the Python file being read
 
     def child(self, **over):
         kw = {"shared": self.shared, "variables": self.vars, "positional": self.positional, "remote": self.remote,
               "level": self.level}
         kw.update(over)
         new = Scan(kw.pop("cwd", self.cwd or ""), **kw)
-        new.functions, new.calling = dict(self.functions), self.calling
+        new.functions, new.calling, new.vouch = dict(self.functions), self.calling, self.vouch
         return new
+
+    @staticmethod
+    def changed():
+        return Hold(CHANGED)
+
+    def tick(self):
+        if time.monotonic() > self.shared.until:
+            raise Hold(SLOW)
+
+    def spend(self, size):
+        """Everything a command expands to counts, so a few characters can't become gigabytes."""
+        self.shared.expanded += size
+        if self.shared.expanded > MAX_TEXT:
+            raise Hold(GROWS)
+
+    @staticmethod
+    def kept(value):
+        """A variable's value; one that is too long is unknown."""
+        size = len(value) if isinstance(value, str) else sum(len(v) + 1 for v in value)
+        return value if size <= MAX_VALUE else U
 
     # ---- values ----------------------------------------------------------------------------
 
@@ -203,6 +276,8 @@ class Scan:
                 return other if known else ""
             return known if op == "?" else U
         if rest[0] in "%#":
+            if len(known) > MAX_TRIM:
+                return U
             pat = rest.lstrip(rest[0])
             pat = self.text(self._parts(pat))
             cuts = range(len(known) + 1)
@@ -242,6 +317,10 @@ class Scan:
                 cur = (cur or "") + U
                 continue
             got = self.value(text) if kind == "var" else self.captured(text)
+            size = len(got) if isinstance(got, str) else sum(len(v) + 1 for v in got)
+            self.spend(size)
+            if size + len(cur or "") > MAX_WORD:
+                raise Hold(GROWS)
             if isinstance(got, tuple):
                 if quoted and text not in {"*"} and "[*]" not in text:
                     for n, item in enumerate(got):
@@ -288,7 +367,7 @@ class Scan:
         if not isinstance(text, Edited):
             return text
         self.edit_words(text.edit)
-        return text.text
+        raise Hold(CHANGED)  # words that were harmless before an edit can be a send after it
 
     @staticmethod
     def edit_words(edit):
@@ -297,6 +376,9 @@ class Scan:
 
     def run(self, text, stdin=None):
         """Judge every command in ``text``; return what it prints (with U where unknown)."""
+        self.tick()
+        if "\0" in text:
+            raise Hold(NUL)  # a shell drops them, so the words it runs are not the words here
         try:
             tokens = lex(text)
         except (Unparsed, RecursionError):
@@ -360,7 +442,10 @@ class Scan:
                     break
                 groups.append(len(printed))
                 words.pop(0)
+            if op == "&":
+                self.shared.background = True
             if words and bare in {"done", "fi", "esac"} and op in {"|", "|&"}:
+                self.shared.loops -= bare == "done" and self.shared.loops > 0
                 grouped = U
             if words and bare == "}" or op == ")":
                 if op == ")" and words and bare != "}":
@@ -394,9 +479,20 @@ class Scan:
 
     def simple(self, words, redirs, stdin):
         """One simple command, once per value of a loop variable it uses."""
+        if not self.vouch:
+            return self.each(words, redirs, stdin)
+        try:
+            return self.each(words, redirs, stdin)
+        except Hold as hold:  # what a trusted script does itself is the owner's word; the files it uses are not
+            if str(hold) in FIRM - {SEND}:
+                raise
+            return U
+
+    def each(self, words, redirs, stdin):
+        self.tick()
         self.shared.steps += 1
         if self.shared.steps > MAX_STEPS:
-            raise Hold(TEXT)
+            raise Hold(GROWS)
         loops = {n for parts in words + [r[1] for r in redirs] for k, t, _ in parts if k in {"var", "sub", "proc"}
                  for n in re.findall(r"[A-Za-z_]\w*", t) if isinstance(self.vars.get(n), Choice)}
         if not loops:
@@ -406,6 +502,7 @@ class Scan:
             for n in loops:
                 self.vars[n] = keep[n][min(i, len(keep[n]) - 1)]
             out += self.once(words, redirs, stdin)
+            self.spend(len(out))
         for n in loops:
             self.vars[n] = keep[n]
         return out
@@ -426,7 +523,12 @@ class Scan:
                 self.text(parts)
         words = list(words)
         while words and self._bare(words[0]) in KEYWORDS:
-            timed = self._bare(words.pop(0)) == "time"
+            word = self._bare(words.pop(0))
+            timed = word == "time"
+            if word in {"while", "until"}:
+                self.shared.loops += 1
+            elif word == "done":
+                self.shared.loops -= self.shared.loops > 0
             while timed and words and self._bare(words[0]) in {"-p", "--"}:
                 words.pop(0)
         head = self._bare(words[0]) if words else ""
@@ -448,11 +550,11 @@ class Scan:
                 continue
             name, rest = m.group(1), [("lit", first[1][m.end():], False)] + parts[1:]
             if len(rest) > 1 and rest[1][0] == "array":
-                env[name] = tuple(f for tok in self._array(rest[1][1]) for f in tok)
+                env[name] = self.kept(tuple(f for tok in self._array(rest[1][1]) for f in tok))
             else:
                 old = self.vars.get(name)
                 got = self.text([p for p in rest if p[1] or p[0] != "lit"])
-                env[name] = U if m.group(2) else (old if isinstance(old, str) else U) + got if m.group(3) else got
+                env[name] = self.kept(U if m.group(2) else (old if isinstance(old, str) else U) + got if m.group(3) else got)
         self.environment(env)
         if not argv:
             self.vars.update(env)
@@ -470,14 +572,18 @@ class Scan:
         edited = self.edited = self.filtered(argv, fed) if argv and U in out else None
         for op, target in writes:
             path = self.path(target)
+            if path is None:
+                self.unsure(target)
+                continue
             if path and edited and op != ">>":
-                self.shared.files[path] = edited
+                self.put(path, edited)
                 continue
             if path and not path.startswith("/dev/"):
                 old = self.shared.files.get(path, "") if op == ">>" else ""
                 if op == ">>" and path not in self.shared.files and not self.remote and os.path.exists(path):
                     old = self.contents(path)
-                self.shared.files[path] = (old if isinstance(old, str) else U) + out
+                self.spend(len(out) + len(old if isinstance(old, str) else U))
+                self.put(path, (old if isinstance(old, str) else U) + out)
         return "" if writes else out
 
     def filtered(self, argv, fed):
@@ -509,6 +615,7 @@ class Scan:
         if not re.fullmatch(r"[A-Za-z_]\w*", name):
             return ""
         values = []
+        self.shared.loops += 1
         for parts in words[3:]:
             for f in self.fields(parts):
                 hits = self.expand_glob(f)
@@ -528,6 +635,9 @@ class Scan:
         for name, val in env.items():
             if not isinstance(val, str) or not val:
                 continue
+            if name in CODE_ENV and not self.vouch:
+                self.shared.code_env = True
+                self.vars[name] = val
             if name == "PATH":
                 self.search_path(val)
             elif name in RUN_ENV:
@@ -571,9 +681,10 @@ class Scan:
         if os.path.islink(path) and not links and not real.startswith(SYSTEM) and \
                 not (real + "/").startswith(os.path.realpath(os.path.join(os.path.dirname(path), *self._up(path))) + "/"):
             raise Hold(LINK)
+        self.tick()
         self.shared.reads += 1
         if self.shared.reads > MAX_FILES:
-            raise Hold(DEEP)
+            raise Hold(MANY)
         try:
             fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
@@ -581,14 +692,14 @@ class Scan:
                 if not stat.S_ISREG(info.st_mode):
                     raise Hold(MISSING)
                 head = os.read(fd, 4096)
-                if b"\0" in head:
-                    return None, real  # a compiled program
+                if program(head):
+                    return None, real
                 if info.st_size > MAX_SCRIPT:
                     raise Hold(LARGE)
                 data = head
                 self.shared.read_bytes += info.st_size
                 if self.shared.read_bytes > MAX_BYTES:
-                    raise Hold(DEEP)
+                    raise Hold(MANY)
                 while len(data) <= MAX_SCRIPT:
                     more = os.read(fd, 65536)
                     if not more:
@@ -600,6 +711,8 @@ class Scan:
             raise Hold(MISSING) from None
         if len(data) > MAX_SCRIPT:
             raise Hold(LARGE)
+        if b"\0" in data:
+            raise Hold(NUL)
         return data, real
 
     def contents(self, written):
@@ -608,13 +721,18 @@ class Scan:
         if path is None or self.remote:
             return U
         made = self.shared.files.get(path)
+        if isinstance(made, Changed):
+            return U
         if isinstance(made, (str, Edited)):
+            self.spend(len(made) if isinstance(made, str) else 0)
             return made if isinstance(made, str) else U
         if not made and not os.path.exists(path):
             self.shared.notes.append("gone")
         try:
             data, _ = self.load(made.path if made else path, links=True)
-        except Hold:
+        except Hold as hold:
+            if str(hold) in {SLOW, MANY}:
+                raise
             return U
         return U if data is None else data.decode("utf-8", "replace")
 
@@ -630,6 +748,8 @@ class Scan:
         if written.startswith("/dev/fd/") or written in {"/dev/stdin", "-"}:
             raise Hold(TEXT)
         path = self.path(written)
+        if self.vouch and not installed:
+            return self.listed(path, args, kind, shared_scope)
         if path is None:
             hold = Hold(MISSING)
             hold.trail = ("?" + written,)
@@ -643,22 +763,23 @@ class Scan:
         made = self.shared.files.get(path)
         if isinstance(made, Copy):
             path, made = made.path, self.shared.files.get(made.path)
-        if made is None and any((path + "/").startswith(folder.rstrip("/") + "/") for folder in self.shared.rewritten):
-            raise Hold(TEXT)  # an archive or a patch the gate can't read may just have replaced it
+        if isinstance(made, Changed) or made is None and self.may_have_changed(path, os.path.realpath(path), installed):
+            raise Hold(CHANGED)
         for edit in self.shared.edits + ([made.edit] if isinstance(made, Edited) else []):
             self.edit_words(edit)
         if isinstance(made, (str, Edited)):
-            text, real = made if isinstance(made, str) else made.text, path
+            text, real = self.plain(made), path
         else:
             data, real = self.load(path, links=installed)
             if data is None:
+                if kind:
+                    raise Hold(NUL)  # an interpreter was told to read a compiled program as text
                 return self.binary(real, args)
             digest = hashlib.sha256(data).hexdigest()
             if "\n" in real or "\\" in real:
                 raise Hold(MISSING)  # a name the run-time check could not carry
             if self.shared.trusted.get(real, self.shared.trusted.get(path)) == digest:
-                self.shared.pins[real] = digest
-                return
+                return self.trusted_script(data.decode("utf-8", "replace"), digest, path, real, args, kind, shared_scope)
             if not installed:
                 self.shared.pins[real] = digest
             text = data.decode("utf-8", "replace")
@@ -667,15 +788,10 @@ class Scan:
         if len(self.shared.stack) >= MAX_LEVELS:
             raise Hold(DEEP)
         self.shared.stack.append(real)
+        for name in {path, real}:
+            self.shared.ran[name] = self.shared.ran.get(name) or self.shared.loops > 0
         try:
-            first = text.split("\n", 1)[0]
-            named = [base(w) for w in first[2:].split() if not w.startswith("-") and "=" not in w] if first.startswith("#!") else []
-            named = [n for n in named if n != "env"]
-            interp = named[0] if named else ""
-            language = CODE.get(interp) or ("shell" if interp in SHELLS else "")
-            if kind and kind != "shell":
-                language = kind
-            language = language or EXTENSIONS.get(os.path.splitext(real)[1]) or ("shell" if kind == "shell" or not interp else interp)
+            language = self.language(text, kind, real)
             if language == "shell":
                 if text and U in text:
                     raise Hold(TEXT)
@@ -687,9 +803,99 @@ class Scan:
                 if shared_scope:
                     self.cwd = inner.cwd
             else:
-                self.code(text, language, real)
+                self.code(text, language, real, args)
         finally:
             self.shared.stack.pop()
+
+    @staticmethod
+    def language(text, kind, real):
+        line = text.split("\n", 1)[0]
+        named = [base(w) for w in line[2:].split() if not w.startswith("-") and "=" not in w] if line.startswith("#!") else []
+        named = [n for n in named if n != "env"]
+        interp = named[0] if named else ""
+        if kind and kind != "shell":
+            return kind
+        return CODE.get(interp) or ("shell" if interp in SHELLS else "") or EXTENSIONS.get(os.path.splitext(real)[1]) or (
+            "shell" if kind == "shell" or not interp else interp)
+
+    # ---- scripts the owner trusts ----------------------------------------------------------------
+
+    def trusted_script(self, text, digest, path, real, args, kind="", shared_scope=False):
+        """The owner vouched for these bytes, so what they do is not judged. Every file they import, source or run
+        is code too, so each needs its own line. This walks the script only to find those files."""
+        self.shared.pins[real] = digest
+        if self.shared.code_env and not self.vouch:
+            raise Hold(UNLISTED)  # the command points the interpreter at other code
+        if real in self.shared.vouched:
+            return
+        self.shared.vouched.add(real)
+        if "\0" in text:
+            raise Hold(NUL)
+        language = self.language(text, kind, real)
+        inner = self.child(positional=[path] + list(args), level=self.level + 1)
+        inner.vouch = True
+        if language != "shell":
+            return inner.uses(text, language, real)
+        if shared_scope:
+            inner.vars = self.vars
+        inner.run(text)
+
+    def listed(self, path, args=(), kind="", shared_scope=False):
+        """A file a trusted script uses: on the list with these bytes, or held."""
+        if path is None:
+            self.shared.notes.append("a trusted script uses a file whose name the gate can't work out")
+            if self.shared.listing is None:
+                raise Hold(UNLISTED)
+            return
+        if path in self.shared.own or not os.path.exists(path) and path not in self.shared.files or os.path.isdir(path):
+            return  # the script made it itself, or it isn't there
+        if path in self.shared.files or self.may_have_changed(path, os.path.realpath(path)):
+            raise Hold(CHANGED)
+        data, real = self.load(path, links=True)
+        if data is None:
+            return
+        digest = hashlib.sha256(data).hexdigest()
+        if self.shared.listing is not None:
+            self.shared.listing[path] = digest
+        elif self.shared.trusted.get(real, self.shared.trusted.get(path)) != digest:
+            raise Hold(UNLISTED)
+        self.trusted_script(data.decode("utf-8", "replace"), digest, path, real, args, kind, shared_scope)
+
+    def uses(self, text, language, real):
+        """The project files that code other than shell loads or runs."""
+        folder = os.path.dirname(real)
+        if language != "python":
+            return self.loads(text, language, folder)
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return None
+        self.python_names(tree, real)
+        folders = [folder]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Constant, ast.BinOp, ast.Call)):
+                said = self.constant(node)
+                if not said or U in said or len(said) > 300 or "\n" in said:
+                    continue
+                for start in (folder, self.cwd or folder):
+                    path = os.path.normpath(os.path.join(start, os.path.expanduser(said)))
+                    if os.path.isdir(path) and path not in folders and len(folders) < 20:
+                        folders.append(path)
+                    elif os.path.splitext(path)[1] in {*EXTENSIONS, ".sh", ".command"} and os.path.isfile(path):
+                        self.listed(path)
+        self.beside_library(folder)
+        for node in ast.walk(tree):
+            self.tick()
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for start in folders:
+                    self.python_import(node, start)
+            elif isinstance(node, ast.Call):
+                try:
+                    self.python_call(node, folder)
+                except Hold as hold:
+                    if str(hold) in FIRM - {SEND}:
+                        raise
+        return None
 
     def binary(self, real, args):
         """A compiled program run by path: a copy or link of a send program is that program."""
@@ -715,10 +921,20 @@ class Scan:
 
     # ---- code other than shell ---------------------------------------------------------------
 
-    def code(self, text, language, real=""):
+    def code(self, text, language, real="", args=()):
         text = self.plain(text)
+        self.shared.reading.append((text, list(args), not real))
+        try:
+            return self.read_code(text, language, real)
+        finally:
+            self.shared.reading.pop()
+
+    def read_code(self, text, language, real):
+        if "\0" in text:
+            raise Hold(NUL)
         if language == "python":
             return self.python(text, real)
+        self.code_writes(text, language)
         if language == "osascript":
             return self.applescript(text)
         if U in text and not (self.level and text.strip().strip(U).strip()):
@@ -731,7 +947,7 @@ class Scan:
         if language == "tcl":
             for line in re.findall(r"\b(?:spawn|exec|system)\s+([^\n;\]]+)", text)[:50]:
                 self.quietly(lambda here: here.run(line.strip('"{}')), folder)
-        if language == "go" and "os/exec" in text and CODE_MENTION.search(text):
+        if OTHER_EXEC.search(text) and CODE_MENTION.search(text):
             raise Hold(SEND)
         for m in list(RUNS_SHELL.finditer(text))[:200]:
             self.named(m.group(2), folder, shell=True)
@@ -741,10 +957,13 @@ class Scan:
         if RUNS_SHELL.search(text) or re.search(r"\bspawn|\bexecFile", text):
             for m in list(re.finditer(r"""["']([\w./~-]{1,300}\.(?:sh|py|js|mjs|cjs|rb|pl|command))["']""", text))[:100]:
                 self.named(m.group(1), folder)
+        self.loads(text, language, folder)
+
+    def loads(self, text, language, folder):
         for m in list(re.finditer(r"""(?:require|import|from|load|require_relative|dofile|include(?:_once)?|require_once)\s*\(?\s*["']([^"'\n]{1,300})["']""",
                                   text))[:100]:
             if m.group(1).startswith((".", "/")) and folder and not self.remote:
-                for tail in ("", ".js", ".mjs", ".cjs", ".ts", ".rb"):
+                for tail in ("", ".js", ".mjs", ".cjs", ".ts", ".rb", "/index.js", "/index.ts"):
                     path = os.path.normpath(os.path.join(folder, m.group(1) + tail))
                     if os.path.isfile(path):
                         self.module(path, language)
@@ -752,18 +971,24 @@ class Scan:
 
     def module(self, path, language):
         """A project file the script imports is part of the script. Up to MAX_MODULES are read."""
-        if path in self.shared.modules or len(self.shared.modules) >= MAX_MODULES or "/node_modules/" in path:
-            return
+        if self.vouch:
+            return self.listed(path, kind=language)
+        if path in self.shared.modules or "/node_modules/" in path:
+            return None
+        if len(self.shared.modules) >= MAX_MODULES:
+            raise Hold(MANY)
         self.shared.modules.add(path)
         try:
             data, real = self.load(path, links=True)
             if data is not None:
+                if self.may_have_changed(path, real) or isinstance(self.shared.files.get(path), Changed):
+                    raise Hold(CHANGED)
                 digest = hashlib.sha256(data).hexdigest()
                 if self.shared.trusted.get(real) != digest:
                     self.code(data.decode("utf-8", "replace"), language, real)
                 self.shared.pins[real] = digest
         except Hold as hold:
-            if str(hold) == SEND:
+            if str(hold) in FIRM:
                 hold.trail = (path,) + hold.trail
                 raise
 
@@ -773,7 +998,7 @@ class Scan:
         try:
             judge(here)
         except Hold as hold:
-            if str(hold) == SEND:
+            if str(hold) in FIRM:
                 raise
 
     def named(self, text, folder, shell=False):
@@ -792,6 +1017,7 @@ class Scan:
             self.quietly(lambda here: here.run(text), folder)
 
     def python(self, text, real=""):
+        self.tick()
         if U in text and self.level and text.strip().strip(U).strip():
             text = text.replace(U, "0")  # inside a script file, an open value is that script's own data
         try:
@@ -816,28 +1042,53 @@ class Scan:
                     if path and os.path.splitext(path)[1] in {*EXTENSIONS, ".sh"} and os.path.isfile(path):
                         self.shared.edits.append(self.contents(node.value))
         folder = os.path.dirname(real) if real else self.cwd
-        self.names = _py_aliases(tree)
-        self.constants = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                name = node.targets[0].id
-                self.constants[name] = None if name in self.constants else node.value
+        self.python_names(tree, real)
+        self.python_writes(tree)
+        if folder and U not in folder:
+            self.beside_library(folder)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 self.python_call(node, folder)
             elif isinstance(node, (ast.Import, ast.ImportFrom)) and folder and U not in folder:
                 self.python_import(node, folder)
 
+    def python_names(self, tree, real):
+        self.names, self.constants, self.here = _py_aliases(tree), {}, real
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                self.constants[name] = None if name in self.constants else node.value
+
+    def beside_library(self, folder):
+        """signal.py beside the script is loaded instead of Python's own, by any import that needs it."""
+        if self.remote or folder in self.shared.modules:
+            return
+        self.shared.modules.add(folder)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return
+        for name in sorted(names):
+            stem, ext = os.path.splitext(name)
+            path = os.path.join(folder, name if ext else os.path.join(name, "__init__.py"))
+            if ext in {"", ".py"} and stem in sys.stdlib_module_names and os.path.isfile(path) and os.path.realpath(path) not in self.shared.stack:
+                self.beside(path)
+
+    def beside(self, path):
+        keep = self.names, self.constants, self.here
+        self.module(path, "python")
+        self.names, self.constants, self.here = keep
+
     def python_import(self, node, folder):
         """A module that sits beside the script is part of the script."""
         names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] + [
             (node.module + "." if node.module else "") + a.name for a in node.names]
         for name in names:
-            beside = os.path.join(folder, *name.split(".")) + ".py" if name else ""
-            if beside and os.path.isfile(beside) and not self.remote and os.path.realpath(beside) not in self.shared.stack:
-                keep = self.names, self.constants
-                self.module(beside, "python")
-                self.names, self.constants = keep
+            parts = [p for p in name.split(".") if p]
+            for path in ([os.path.join(folder, *parts) + ".py"] if parts else []) + [
+                    os.path.join(folder, *parts[:n], "__init__.py") for n in range(1, len(parts) + 1)]:
+                if os.path.isfile(path) and not self.remote and os.path.realpath(path) not in self.shared.stack:
+                    self.beside(path)
 
     def python_call(self, node, folder):
         func = node.func
@@ -886,6 +1137,11 @@ class Scan:
                 here.script_beside(argv, folder, None if fed is None else self.constant(fed))
             elif U not in argv[0] and len(argv[0]) < 1024:
                 self.named(argv[0], folder)
+                name = base(argv[0])
+                if name in {"cp", "mv", "ln", "install", "git", "tee", "sed", "gsed", "curl", "wget", "tar", "unzip", "patch"}:
+                    here.quietly(lambda deeper: deeper.command(argv), here.cwd)
+                else:
+                    here.effects(name, argv[1:])
         elif name in {"system", "popen", "getoutput", "getstatusoutput", "create_subprocess_shell"} or any(
                 k.arg == "shell" and getattr(k.value, "value", True) for k in node.keywords):
             text = self.constant(first)
@@ -927,11 +1183,15 @@ class Scan:
         try:
             self.child(positional=None).run(text)
         except Hold as hold:
-            if str(hold) in {SEND, LINK, DEEP, LARGE}:
+            if str(hold) in FIRM | {LINK, DEEP, LARGE}:
                 raise
 
     def constant(self, node, depth=0):
         """A string expression with its open parts as U: 'a' + 'b', f"..", "".join([...]), a name set once."""
+        if depth > 40:
+            return U
+        if isinstance(node, ast.Name) and node.id == "__file__":
+            return self.here or U
         if isinstance(node, ast.Name) and depth < 5:
             value = self.constants.get(node.id)
             return self.constant(value, depth + 1) if value is not None else U
@@ -939,14 +1199,33 @@ class Scan:
             return node.value if isinstance(node.value, str) else node.value.decode("utf-8", "replace") if isinstance(
                 node.value, bytes) else str(node.value)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return self.constant(node.left) + self.constant(node.right)
+            return self.constant(node.left, depth + 1) + self.constant(node.right, depth + 1)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            left, right = self.constant(node.left, depth + 1), self.constant(node.right, depth + 1)
+            return right if right.startswith("/") else left + "/" + right
+        if isinstance(node, ast.Attribute) and node.attr == "parent":
+            whole = self.constant(node.value, depth + 1)
+            return U if U in whole else os.path.dirname(whole) or "."
+        if isinstance(node, ast.Call) and node.args and not any(isinstance(a, ast.Starred) for a in node.args):
+            called = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            if called in {"Path", "PurePath", "str", "expanduser", "abspath", "realpath", "fspath"} and len(node.args) == 1:
+                return self.constant(node.args[0], depth + 1)
+            if called == "dirname":
+                whole = self.constant(node.args[0], depth + 1)
+                return U if U in whole else os.path.dirname(whole) or "."
+            if called in {"with_suffix", "with_name"} and isinstance(node.func, ast.Attribute):
+                return U + ("/" if called == "with_name" else "") + self.constant(node.args[0], depth + 1)
+            if called == "join" and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "path":
+                return "/".join(self.constant(a, depth + 1) for a in node.args)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and getattr(node.func.value, "id", "") == "tempfile":
+            return _TEMP + "python/" + U + "/"
         if isinstance(node, ast.JoinedStr):
             return "".join(self.constant(v) if isinstance(v, ast.Constant) else U for v in node.values)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr == "join" and node.args and isinstance(node.args[0], (ast.List, ast.Tuple)):
                 return self.constant(node.func.value).join(self.constant(e) for e in node.args[0].elts)
-            if node.func.attr in {"encode", "strip"}:
-                return self.constant(node.func.value)
+            if node.func.attr in {"encode", "strip", "resolve", "expanduser", "absolute"}:
+                return self.constant(node.func.value, depth + 1)
         return U
 
     def applescript(self, text):
@@ -1040,12 +1319,17 @@ class Scan:
                 return U
             keep = self.positional, self.calling
             self.positional, self.calling = [(self.positional or [""])[0]] + args, self.calling + (head,)
+            self.spend(len(args))
             try:
                 return self.tokens(self.functions[head], stdin)
             finally:
                 self.positional, self.calling = keep
         if U in name or (U in head and "/" not in head):
             return self.unknown_program(args, stdin)
+        if "/" in head and not self.remote and self.shared.venvs and re.fullmatch(r"(?:python|pip)[\d.]*", os.path.basename(head)):
+            path = self.path(head)
+            if path and os.path.dirname(path) in self.shared.venvs and path not in self.shared.files and not os.path.lexists(path):
+                return self.judge([os.path.basename(head)] + args, stdin)  # what a new venv puts there
         self.sender(argv)
         if name in SENDERS and self.is_installed(name, head):
             return U  # the real send program: its words were read above, its own code is not the command's
@@ -1053,6 +1337,8 @@ class Scan:
             return self.interpreter_shell(args, stdin)
         if name in CODE and not self.shadowed(head):
             return self.interpreter_code(CODE[name], args, stdin)
+        if name not in LAUNCHERS and name not in RUN_WORD and name not in MODELLED:
+            self.effects(name, args)
         special = getattr(self, "do_" + re.sub(r"[^a-z0-9]", "_", name.lower()), None) if name else None
         if name == "[" or name == "[[":
             return ""
@@ -1114,8 +1400,7 @@ class Scan:
             return True
         try:
             real = os.path.realpath(path)
-            with open(real, "rb") as handle:
-                return handle.read(2) == b"#!" and not real.startswith(SYSTEM)
+            return not program(first(real, 4096)) and not real.startswith(SYSTEM)
         except OSError:
             return True
 
@@ -1132,11 +1417,15 @@ class Scan:
         try:
             if os.path.getsize(found) > MAX_SCRIPT // 4 and not name.endswith((".sh", ".py")):
                 return
-            self.script(found, args, installed=True)
+            keep, self.vouch = self.vouch, False
+            try:
+                self.script(found, args, installed=True)
+            finally:
+                self.vouch = keep
         except OSError:
             return
         except Hold as hold:
-            if str(hold) == SEND:
+            if str(hold) in FIRM:
                 raise
 
     def interpreter_shell(self, args, stdin):
@@ -1205,7 +1494,7 @@ class Scan:
                 continue
             break
         if texts:
-            self.code("\n".join(texts), language)
+            self.code("\n".join(texts), language, args=args[i:])
             if language == "python" and re.fullmatch(
                     r"\s*import tempfile(?:,\s*os)?\s*;\s*(?:print\(tempfile\.(?:mkstemp|mkdtemp|mktemp)\([^()]*\)(?:\[1\])?\)|"
                     r"fd,\s*p\s*=\s*tempfile\.mkstemp\([^()]*\);\s*os\.close\(fd\);\s*print\(p\))\s*", texts[0]):
@@ -1227,7 +1516,7 @@ class Scan:
             return self.do_npm(rest, stdin) if rest[0] == "run" and named else U
         if not rest or rest[0] == "-":
             if stdin is not None:
-                self.code(stdin, language)
+                self.code(stdin, language, args=rest[1:])
             return U
         if rest[0] == U and stdin is None and len(rest) == 1:
             raise Hold(TEXT)
@@ -1243,6 +1532,10 @@ class Scan:
             return U
         if U in rest[0]:
             raise Hold(OTHER)
+        if rest[0] in {"venv", "virtualenv"}:
+            self.new_venv(rest[1:])
+        else:
+            self.effects(rest[0], rest[1:])
         if rest[0] in {"hermes_cli.main", "hermes_cli"}:
             self.sender(["hermes"] + rest[1:])
         if rest[0] in {"pdb", "cProfile", "profile", "trace", "runpy", "timeit", "coverage", "ipdb", "debugpy", "memory_profiler", "viztracer"}:
@@ -1260,6 +1553,20 @@ class Scan:
                     self.script(path, rest[1:], "python")
         return U
 
+    def new_venv(self, args, default=""):
+        """A venv made in this command: its activate script is Python's own text, unless one is there already."""
+        for a in [a for a in args if not a.startswith("-")] or ([default] if default else []):
+            path = self.path(a)
+            if path and not self.remote:
+                self.shared.venvs.add(os.path.join(path, "bin"))
+                script = os.path.join(path, "bin", "activate")
+                if script not in self.shared.files and not os.path.lexists(script):
+                    self.shared.files[script] = ""
+
+    def do_virtualenv(self, args, stdin):
+        self.new_venv(args)
+        return U
+
     # ---- programs that print something plain ---------------------------------------------------
 
     def do_echo(self, args, stdin):
@@ -1273,7 +1580,7 @@ class Scan:
 
     def do_printf(self, args, stdin):
         if args[:1] == ["-v"] and len(args) > 2:
-            self.vars[args[1]] = self.do_printf(args[2:], None)
+            self.vars[args[1]] = self.kept(self.do_printf(args[2:], None))
             return ""
         args = args[1:] if args[:1] == ["--"] else args
         if not args:
@@ -1283,6 +1590,7 @@ class Scan:
         need = len([m for m in spec.finditer(form) if m.group(1) != "%"])
         for start in range(0, max(1, len(values)) if need else 1, need or 1):
             batch = iter(values[start:start + need])
+            self.spend(len(form))
             out.append(spec.sub(lambda m: "%" if m.group(1) == "%" else ansi_c(next(batch, "")) if m.group(1)[-1] == "b"
                                 else next(batch, ""), form))
         return "".join(out)
@@ -1320,8 +1628,7 @@ class Scan:
         if path is None or self.remote or path in self.shared.files:
             return self.contents(written)
         try:
-            with open(path, "rb") as handle:
-                return handle.read(4096).decode("utf-8", "replace") if stat.S_ISREG(os.fstat(handle.fileno()).st_mode) else U
+            return first(path, 4096).decode("utf-8", "replace") or U
         except OSError:
             return ""
 
@@ -1351,6 +1658,9 @@ class Scan:
         return "".join(f"{x}\n" for x in out)
 
     def do_uv(self, args, stdin):
+        if args[:1] == ["venv"]:
+            self.new_venv(args[1:], ".venv")
+            return U
         return "python3\n" if args[:2] == ["python", "find"] else self.run_tool("uv", args, stdin)
 
     def do_pwd(self, args, stdin):
@@ -1434,8 +1744,10 @@ class Scan:
         return U if args or stdin is None or U in stdin else "\n".join(line[::-1] for line in stdin.split("\n"))
 
     def do_git(self, args, stdin):
-        i = 0
+        i, folder = 0, self.cwd or ""
         while i < len(args) and args[i].startswith("-"):
+            if args[i] in {"-C", "--work-tree"} and i + 1 < len(args):
+                folder = self.path(args[i + 1]) or ""
             if args[i] == "-c" and i + 1 < len(args):
                 self.git_setting(*(args[i + 1].partition("=")[::2]))
             elif args[i].startswith("--exec-path="):
@@ -1445,6 +1757,7 @@ class Scan:
         if U in verb:
             raise Hold(OTHER)
         plain = [a for a in rest if not a.startswith("-")]
+        self.git_effects(verb, rest, folder)
         if verb == "config" and len(plain) >= 2:
             self.git_setting(plain[0] if plain[0] not in {"set", "get"} else plain[1], plain[-1] if plain[0] != "get" else "")
         elif verb in {"apply", "am"}:
@@ -1498,21 +1811,35 @@ class Scan:
         for a in args:
             path = None if a.startswith("-") else self.path(a)
             if path and not path.startswith("/dev/"):
-                old = self.shared.files.get(path, "") if "-a" in args else ""
-                self.shared.files[path] = (old if isinstance(old, str) else U) + (stdin or "")
+                old = self.shared.files.get(path, U if os.path.exists(path) else "") if "-a" in args else ""
+                self.spend(len(stdin or "") + len(old if isinstance(old, str) else U))
+                self.put(path, (old if isinstance(old, str) else U) + (stdin or ""))
+            elif path is None and not a.startswith("-"):
+                self.unsure(a)
         return stdin or ""
 
     def do_cp(self, args, stdin):
         plain = [a for a in args if not a.startswith("-")]
+        for n, a in enumerate(args[:-1]):
+            if a in {"-t", "--target-directory"} and args[n + 1] in plain:
+                plain.remove(args[n + 1])
+                plain.append(args[n + 1])
         target = self.path(plain[-1]) if len(plain) > 1 else None
-        if not target or self.remote:
+        if self.remote:
             return ""
+        if not target:
+            for source in plain[:-1]:
+                self.unsure(plain[-1] + (os.path.basename(source.rstrip("/")) if plain[-1].endswith("/") else ""))
+            return ""
+        if any(re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*|--recursive|--archive", a) for a in args) or any(
+                os.path.isdir(self.path(source) or "") for source in plain[:-1]):
+            self.folder(target)
         into = os.path.isdir(target) or plain[-1].endswith("/") or len(plain) > 2
         for source in plain[:-1]:
             path = self.path(source)
             made = os.path.join(target, os.path.basename(source.rstrip("/"))) if into else target
             old = self.shared.files.get(path) if path else None
-            self.shared.files[made] = old if old is not None else Copy(path) if path else U
+            self.put(made, old if old is not None else Copy(path) if path else U)
         return ""
 
     do_mv = do_ln = do_install = do_cp
@@ -1520,9 +1847,14 @@ class Scan:
     def do_curl(self, args, stdin):
         for n, a in enumerate(args[:-1]):
             if a in {"-o", "--output", "-O"} or re.fullmatch(r"-[a-zA-Z]*o", a):
-                path = self.path(args[n + 1])
-                if path:
-                    self.shared.files[path] = U
+                self.write_to(args[n + 1], U)
+        if any(re.fullmatch(r"-[a-zA-Z]*[OJ][a-zA-Z]*|--remote-name(?:-all)?", a) for a in args):
+            for a in args:
+                if "://" in a:
+                    self.write_to(a.split("?")[0].rstrip("/").rsplit("/", 1)[-1], U)
+        for a in args:
+            if a.startswith("--output="):
+                self.write_to(a[9:], U)
         return U
 
     def do_wget(self, args, stdin):
@@ -1530,7 +1862,7 @@ class Scan:
             if "://" in a:
                 path = self.path(a.split("?")[0].rstrip("/").rsplit("/", 1)[-1])
                 if path:
-                    self.shared.files[path] = U
+                    self.put(path, U)
         return self.do_curl([{"-O": "-o"}.get(a, a) for a in args], stdin)
 
     def do_patch(self, args, stdin):
@@ -1543,29 +1875,32 @@ class Scan:
         return U
 
     def patched(self, text):
-        if text is None or not isinstance(text, str) or U in text:
-            if self.cwd:
-                self.shared.rewritten.append(self.cwd)
-        else:
+        named = re.findall(r"^\+\+\+ (?:b/)?([^\t\n]+)", text, re.M) if isinstance(text, str) and U not in text else []
+        if not named:
+            self.folder(self.cwd)
+        for name in named[:200]:
+            self.write_to(name)
+        if named:
             self.shared.edits.append(text)
 
     def do_unzip(self, args, stdin):
         into = next((args[n + 1] for n, a in enumerate(args[:-1]) if a == "-d"), ".")
-        if not {"-l", "-t", "-p"} & set(args) and self.path(into):
-            self.shared.rewritten.append(self.path(into))
+        if not {"-l", "-t", "-p"} & set(args):
+            self.folder(self.path(into))
         return U
 
     def do_perl_edit(self, args):
         for a in args:
             path = None if a.startswith("-") else self.path(a)
-            if path and os.path.isfile(path):
+            if path and (path in self.shared.files or os.path.isfile(path)):
                 self.shared.edits.append(" ".join(args))
+                self.put(path, Changed())
 
     def do_ed(self, args, stdin):
         for a in args:
             path = None if a.startswith("-") else self.path(a)
             if path:
-                self.shared.files[path] = U
+                self.put(path, U)
         return U
 
     def do_cd(self, args, stdin):
@@ -1580,7 +1915,7 @@ class Scan:
         return ""
 
     def do_export(self, args, stdin):
-        env = dict(a.split("=", 1) for a in args if re.match(r"[A-Za-z_]\w*=", a))
+        env = {k: self.kept(v) for k, v in (a.split("=", 1) for a in args if re.match(r"[A-Za-z_]\w*=", a))}
         self.environment(env)
         self.vars.update(env)
         return ""
@@ -1589,7 +1924,8 @@ class Scan:
 
     def do_set(self, args, stdin):
         if "--" in args:
-            self.positional = [(self.positional or [""])[0]] + args[args.index("--") + 1:]
+            words = self.kept(tuple(args[args.index("--") + 1:]))
+            self.positional = None if words == U else [(self.positional or [""])[0]] + list(words)
         return ""
 
     def do_shift(self, args, stdin):
@@ -1896,6 +2232,7 @@ class Scan:
             if a == "-f":
                 rest = [self.contents(args[n + 1])]
         program = rest[0] if rest else ""
+        self.awk_writes(program)
         for m in re.finditer(r'system\s*\(\s*("(?:[^"\\]|\\.)*"\s*\))?|"((?:[^"\\]|\\.)*)"\s*\|\s*getline|\|\s*&?\s*"((?:[^"\\]|\\.)*)"', program):
             text = (m.group(1) or "").rstrip(") \t")[1:-1] or m.group(2) or m.group(3)
             if not text:
@@ -1913,6 +2250,14 @@ class Scan:
         script = rest[0] if rest else ""
         if any(re.fullmatch(r"-[a-zA-Z]*i.*|--in-place.*", a) for a in args):
             self.shared.edits.append(" ".join(args))
+            for a in args:
+                path = None if a.startswith("-") else self.path(a)
+                if path and (path in self.shared.files or os.path.isfile(path)):
+                    self.put(path, Changed())
+                elif U in a and a is args[-1]:
+                    self.unsure(a)
+        for m in re.finditer(r"(?:^|[;\n{/|#,])[gpI\d]*\s*[wW]\s+(\S+)", script):
+            self.write_to(m.group(1))
         if re.search(r"(?:^|[;\n{])\s*(?:\d+|\$|/[^/]*/)?\s*e(?:\s+\S|\s*$)", script) or re.search(
                 r"(?:^|[;\n{\d/$])s([/|#,])(?:(?!\1).)*\1(?:(?!\1).)*\1[gpiIm0-9]*e", script):
             raise Hold(OTHER)
@@ -1920,13 +2265,26 @@ class Scan:
         if nth and stdin is not None and isinstance(stdin, str) and U not in stdin and ("-n" in args) == ("p" in script):
             lines = stdin.split("\n")
             return (lines[int(nth.group(1)) - 1] + "\n") if 0 < int(nth.group(1)) <= len(lines) else ""
-        m = re.fullmatch(r"s([/|#,!])(\^?)([^\\\[\]*.+?$()]*?)\1((?:(?!\1)[^\\&])*)\1(g?)", script)
-        if m and len(rest) == 1 and stdin is not None and U not in stdin:
+        files = [a for a in rest[1:] if a] if "-e" not in args else []
+        plain = {a for a in args if a.startswith("-")} <= {"-E", "-r"}
+        if not plain or len(files) > 1 or not files and stdin is None:
+            return U
+        text = self.contents(files[0]) if files else stdin
+        return U if U in text else self.replaced(script, text)
+
+    def replaced(self, script, text):
+        """What plain replacements make of a text (s/a/b/, s/^a/b/g, several with ;), or U."""
+        for step in re.split(r"\s*[;\n]\s*", script.strip()):
+            m = re.fullmatch(r"s([/|#,!])(\^?)([^\\\[\]*.+?$(){}|]*?)\1((?:(?!\1)[^\\&])*)\1(g?)", step)
+            if not m:
+                return U
             _, start, old, new, every = m.groups()
-            lines = stdin.split("\n")
-            return "\n".join((new + x[len(old):] if x.startswith(old) else x) if start else x.replace(old, new, -1 if every else 1)
-                             for x in lines)
-        return U
+            if not old and not start:
+                return U
+            self.spend(len(text) + (text.count(old) if old else text.count("\n") + 1) * len(new))
+            text = "\n".join((new + x[len(old):] if x.startswith(old) else x) if start else x.replace(old, new, -1 if every else 1)
+                             for x in text.split("\n"))
+        return text
 
     do_gsed = do_sed
 
@@ -1943,8 +2301,7 @@ class Scan:
         first = args[0] if args else ""
         if "--extract" in args or "x" in first and "=" not in first and not first.startswith("--"):
             into = next((args[n + 1] for n, a in enumerate(args[:-1]) if a in {"-C", "--directory"}), ".")
-            if self.path(into):
-                self.shared.rewritten.append(self.path(into))
+            self.folder(self.path(into))
         return U
 
     do_gtar = do_tar
@@ -2047,7 +2404,7 @@ class Scan:
             try:
                 here.child(positional=None).run(line.replace("$$", "$").replace("$(", "${") if "$(" in line else line)
             except Hold as hold:
-                if str(hold) == SEND:
+                if str(hold) in FIRM:
                     raise
 
     def do_npm(self, args, stdin):
@@ -2141,9 +2498,16 @@ class Scan:
     do_lldb = do_gdb
 
 
-def scan(command, *, cwd="", trusted=None, path=None, stats=None, variables=None, owner=None, files=True):  # stats: list, for measuring
+# Commands whose writes are followed by their own rules, or by the words they start.
+MODELLED = SHELLS | set(CODE) | SENDERS | {
+    "cp", "mv", "ln", "install", "tee", "curl", "wget", "git", "env", "xargs", "find", "parallel", "source", ".", "eval", "sed", "gsed", "sudo", "ssh",
+    "tar", "gtar", "unzip", "patch", "awk", "gawk", "mawk", "nawk", "npm", "pnpm", "yarn", "npx", "make", "gmake", "watch", "su", "virtualenv", "go"}
+
+
+def scan(command, *, cwd="", trusted=None, path=None, stats=None, variables=None, owner=None, files=True, until=None):  # stats: list, for measuring
     """(reason to hold or None, {script path: sha256} that was judged)."""
-    s = Scan(cwd, trusted=trusted, path=path, variables=variables)
+    s = Scan(cwd, trusted=trusted, path=path, variables=variables, until=until)
+    s.shared.code_env = any(s.vars.get(name) for name in CODE_ENV)
     s.shared.owner, s.shared.read_scripts = owner, files
     if isinstance(s.vars.get("PATH"), str):
         s.search_path(s.vars["PATH"])
@@ -2165,9 +2529,9 @@ def scan(command, *, cwd="", trusted=None, path=None, stats=None, variables=None
     return reason, dict(s.shared.pins)
 
 
-def scan_file(written, *, cwd="", trusted=None, owner=None):
+def scan_file(written, *, cwd="", trusted=None, owner=None, until=None):
     """The same question for a script file that something else will run later."""
-    s = Scan(cwd, trusted=trusted)
+    s = Scan(cwd, trusted=trusted, until=until)
     s.shared.owner = owner
     try:
         s.script(written, [])
@@ -2188,9 +2552,9 @@ def pinned(command, pins):
             "{ echo 'Gatekeeper: a script changed after it was checked. Nothing ran.' >&2; (exit 97); } && {\n" + command + "\n}")
 
 
-def scan_code(code, *, cwd="", trusted=None, owner=None):
+def scan_code(code, *, cwd="", trusted=None, owner=None, until=None):
     """The same question for Python source run by a code tool."""
-    s = Scan(cwd, trusted=trusted)
+    s = Scan(cwd, trusted=trusted, until=until)
     s.shared.owner = owner
     try:
         s.python(code)

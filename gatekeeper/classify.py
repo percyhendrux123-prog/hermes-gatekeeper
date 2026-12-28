@@ -8,6 +8,7 @@ import json
 from pathlib import PurePosixPath
 import re
 import shlex
+import time
 
 from . import programs
 from .consent import channel_id
@@ -32,6 +33,7 @@ class Context:
     owner: object = None
     files: bool = True  # read script files
     pins: dict = field(default_factory=dict)
+    until: float = field(default_factory=lambda: time.monotonic() + programs.SECONDS)  # one limit for the whole tool call
 
 
 @dataclass(frozen=True)
@@ -217,7 +219,7 @@ def terminal(args, context=None):
                 workdir = args.get("workdir")
                 _check(programs.scan(command, cwd=workdir if isinstance(workdir, str) and workdir else context.cwd,
                                      trusted=context.trusted, variables=context.variables, owner=context.owner,
-                                     files=context.files), context)
+                                     files=context.files, until=context.until), context)
             return []
     except RecursionError:
         pass
@@ -280,17 +282,18 @@ def _other_code(name, args, context):
     """Tools that run code without a terminal command: Python source, text typed into a running
     program, and a script handed to the scheduler."""
     if name == "execute_code" and isinstance(args.get("code"), str):
-        _check(programs.scan_code(args["code"], cwd=context.cwd, trusted=context.trusted, owner=context.owner), context)
+        _check(programs.scan_code(args["code"], cwd=context.cwd, trusted=context.trusted, owner=context.owner,
+                                  until=context.until), context)
     elif name == "process_manage" and args.get("action") in {"write", "submit"}:
         data = str(args.get("data") or "")
         if executes_send(data) or programs.scan(data, cwd=context.cwd, trusted=context.trusted, owner=context.owner,
-                                                files=context.files)[0] == programs.SEND:
+                                                files=context.files, until=context.until)[0] == programs.SEND:
             raise Unread(programs.SEND)
     elif name in {"cronjob_manage", "cronjob"} and context.files:
         for key in ("script", "monitor_script"):
             path = args.get(key)
             if isinstance(path, str) and path and programs.scan_file(
-                    path, cwd=context.cwd, trusted=context.trusted, owner=context.owner)[0] == programs.SEND:
+                    path, cwd=context.cwd, trusted=context.trusted, owner=context.owner, until=context.until)[0] == programs.SEND:
                 raise Unread(programs.SEND)
 
 
@@ -317,6 +320,8 @@ def classify(tool_name, args, _depth=0, context=None):
         for call in calls:
             if not isinstance(call, dict) or not isinstance(call.get(name_key), str) or not isinstance(call.get(args_key), dict):
                 raise ValueError("invalid entry")
+            if context is not None and time.monotonic() > context.until:
+                raise Unread(programs.SLOW)
             sends.extend(classify(call[name_key], call[args_key], _depth + 1, context))
         return sends
     except Unread:

@@ -98,12 +98,22 @@ def _hash_file(written):
         return hashlib.sha256(handle.read()).hexdigest()
 
 
+def _starts_like_an_option(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(1) == b"-"
+    except OSError:
+        return True
+
+
 def body_files(command, cwd=None):
     """[(as written, sha256 of bytes)] for each body file a plain send names. Raises BindingError
     for anything whose bytes the gate cannot pin at approval time (allow-list)."""
     unquoted, unsingle = _scan_quotes(command)
     if "`" in unsingle:
         raise BindingError("backticks cannot bind; write the body to a file and use $(cat /abs/file)")
+    if "$(" in unquoted:
+        raise BindingError('put double quotes around it: "$(cat /abs/file)". Without them the file can add options')
     out = []
     rest = unsingle
     for inner in _substitutions(unsingle):
@@ -111,6 +121,8 @@ def body_files(command, cwd=None):
         if not m:
             raise BindingError("only $(cat <absolute path>) can carry a body; other substitutions cannot bind")
         out.append((m.group(2), _hash_file(m.group(2))))
+        if _starts_like_an_option(m.group(2)):
+            raise BindingError("the message file starts with '-', so it can be read as an option; start it with a word")
         rest = rest.replace("$(" + inner + ")", "", 1)
     if "$" in rest:
         raise BindingError("$VARIABLE in a send cannot bind; spell the value out")
@@ -284,8 +296,16 @@ def _owner_send_target(command):
     if len(command) > MAX_COMMAND:
         return None
     command = _OWNER_SUFFIX.sub("", command.strip(), count=1)
+    try:
+        if "$(" in _scan_quotes(command)[0]:
+            return None  # unquoted, the file could add a recipient
+    except BindingError:
+        return None
     for inner in _substitutions(command):
-        if _SUB_CAT.match(inner):
+        body = _SUB_CAT.match(inner)
+        if body:
+            if _starts_like_an_option(body.group(2)):
+                return None
             command = command.replace("$(" + inner + ")", "BODY", 1)
     try:
         unquoted, unsingle = _scan_quotes(command)
@@ -378,7 +398,9 @@ def handle_forms(value):
     """The written forms of a handle that is not a number or email: with and without channel and @."""
     raw = str(value).strip()
     bare = raw.split(":", 1)[1] if re.match(r"[a-z][a-z0-9_-]{0,63}:", raw) else raw
-    return list(dict.fromkeys(f for f in (raw, bare, bare.lstrip("@"), "@" + bare.lstrip("@")) if f.strip("@")))
+    group = re.fullmatch(r"((?:telegram|discord|slack):-?\w+):[0-9.]+", raw)  # a topic or thread belongs to its group
+    return list(dict.fromkeys(f for f in (raw, bare, bare.lstrip("@"), "@" + bare.lstrip("@"), group.group(1) if group else "")
+                              if f.strip("@")))
 
 
 _TARGET_FLAGS = {"--to", "-t", "--handle", "--cc", "--bcc", "--chat-identifier", "--chat-guid"}
@@ -504,31 +526,40 @@ def named_chats(words):
     return out
 
 
-def chat_handles(value, db=None, kind="id"):
-    """Numbers and emails in one Messages chat, read-only; [] when it can't be read or isn't found."""
+def _chat_rows(value, db=None, kind="id"):
+    """(the chat's own identifiers, its members' handles with None for one whose row is gone), read-only."""
     import sqlite3
     column = {"id": "ROWID", "guid": "guid", "identifier": "chat_identifier"}.get(kind)
-    if column is None or not str(value):
-        return []
+    if column is None or not str(value) or kind == "id" and not re.fullmatch(r"[0-9]{1,18}", str(value)):
+        return [], []
     try:
         con = sqlite3.connect(f"file:{db or CHAT_DB}?mode=ro", uri=True, timeout=3)
         try:
             chats = con.execute(f"SELECT ROWID, chat_identifier FROM chat WHERE {column}=?",
                                 (int(value) if kind == "id" else str(value),)).fetchall()
-            rows = [(c[1],) for c in chats]
+            rows = []
             for chat in chats:
-                rows += con.execute("SELECT h.id FROM chat_handle_join j JOIN handle h ON h.ROWID=j.handle_id "
+                rows += con.execute("SELECT h.id FROM chat_handle_join j LEFT JOIN handle h ON h.ROWID=j.handle_id "
                                     "WHERE j.chat_id=?", (chat[0],)).fetchall()
         finally:
             con.close()
     except Exception:
-        return []
-    return sorted({str(r[0]) for r in rows if r and r[0]})
+        return [], []
+    return [str(c[1]) for c in chats if c[1]], [str(r[0]) if r[0] else None for r in rows]
+
+
+def chat_handles(value, db=None, kind="id"):
+    """Numbers, emails and identifiers in one Messages chat; [] when it can't be read or isn't found."""
+    named, members = _chat_rows(value, db, kind)
+    return sorted({m for m in named + members if m})
 
 
 def chat_members(kind, value):
-    """Everyone in a chat a send names, as numbers and emails. BindingError when nobody can be read."""
-    members = [m for m in chat_handles(value, kind=kind) if is_address(m)]
+    """Everyone in a chat a send names, as numbers and emails. BindingError when one of them can't be named."""
+    named, rows = _chat_rows(value, kind=kind)
+    if any(m is None or not is_address(m) for m in rows):
+        raise BindingError(f"--chat-{kind}: somebody in that chat has no number or email the gate can check for a STOP")
+    members = [m for m in named + rows if is_address(m)]
     direct = re.sub(r"^(?:iMessage|SMS|RCS|any);-;", "", str(value), flags=re.I)
     if kind != "id" and is_address(direct):
         members.append(direct)
@@ -590,6 +621,9 @@ def recipient_forms(value):
             ten = digits[-10:]
             full = digits if (part.startswith("+") or len(digits) > 10) else "1" + digits
             forms += ["+" + full, full, ten, "+1" + ten, "1" + ten]
+        made = re.fullmatch(r"\+?(\d{10,15})(?::\d{1,3})?@.+", part)  # 1202...@s.whatsapp.net is that number
+        if made:
+            forms += recipient_forms(made.group(1))
     seen, out = set(), []
     for f in forms:
         if f and f not in seen:
@@ -646,6 +680,22 @@ def _signed(row, key):
     return isinstance(sig, str) and key is not None and hmac.compare_digest(sig, signature(row, key))
 
 
+_ANSWER = re.compile(r"(yes|no)[,:]?[ \t]+(ASK-[0-9a-f]{8})[.!]?", re.I)
+
+
+def says_yes(quote, ask_id):
+    """The owner's whole message is plain answers, one a line, and one of them is yes to this ask. The same
+    rule as front-desk's, checked again here."""
+    said = {}
+    for line in str(quote or "").splitlines():
+        m = _ANSWER.fullmatch(line.strip())
+        if line.strip() and (m is None or m.group(2).upper() in said):
+            return False
+        if m:
+            said[m.group(2).upper()] = m.group(1).lower()
+    return said.get(ask_id.upper()) == "yes"
+
+
 def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=None, sign_key=None, covers=None):
     """Ask ids with a live, signed approve for this send_key, oldest first (pure read).
 
@@ -684,7 +734,7 @@ def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=No
             granted = float(verdict.get("t") or 0)
         elif verdict.get("verdict") == "forward":
             answer = answers.get(ask_id)
-            if not answer or answer.get("verdict") != "approve" or not str(answer.get("quote") or "").strip():
+            if not answer or answer.get("verdict") != "approve" or not says_yes(answer.get("quote"), ask_id):
                 continue
             granted = float(answer.get("t") or 0)
         else:

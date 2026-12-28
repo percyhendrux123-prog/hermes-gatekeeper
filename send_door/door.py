@@ -55,7 +55,7 @@ from typing import Any, Callable, Optional
 
 from gatekeeper import consent, quiet_hours, stoplist, suppression
 from gatekeeper.approval import handle_forms, recipient_forms
-from gatekeeper.storage import Ledger, canonical_recipient, is_address
+from gatekeeper.storage import Ledger, canonical_recipient, is_address, service_address
 
 MAX_LINE = 32 * 1024
 MAX_TEXT = 4000        # the owner reads all of it before saying yes
@@ -169,6 +169,8 @@ class Door:
 
     def _person(self, db: sqlite3.Connection, to: str) -> list:
         """Every written form a STOP may be kept under. A handle must be linked to a person first."""
+        if service_address(to):
+            raise Refused("that is a chat service's own address; name the person by number or email")
         if is_address(to):
             return recipient_forms(to)
         forms = handle_forms(to)

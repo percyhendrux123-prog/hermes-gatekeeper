@@ -49,15 +49,36 @@ class Gatekeeper:
         shared = getattr(self.settings, "stop_list", "")
         if found or not shared:
             return found
+        # A STOP that could not be shared when it came in is added now. Until that works, nothing is sent.
+        listed = stoplist.share(shared, {r[0] for r in db.execute("SELECT recipient_id FROM suppressions")}, "profile")
         keys = stoplist.ids(forms)
         for key in list(keys):
             keys.update(r[0] for r in db.execute("SELECT person_id FROM people WHERE handle_id=? AND person_id!=''", (key,)))
-        return ("block", "suppressed") if stoplist.stopped(shared, keys) else None
+        return ("block", "suppressed") if keys & listed else None
 
-    def optout(self, db, who, source):
-        self.ledger.optout(db, who)
-        if getattr(self.settings, "stop_list", ""):
-            stoplist.add(self.settings.stop_list, who, source)
+    def optout(self, who, source):
+        """Save a STOP in this profile first, on its own, then on the shared list. Each is tried whatever
+        happens to the other. ``stoplist.Unreadable`` means it is saved here and still has to be shared."""
+        failed = None
+        try:
+            with self.ledger.transaction() as db:
+                self.ledger.optout(db, who)
+        except Exception as exc:
+            failed = exc
+        try:
+            if getattr(self.settings, "stop_list", ""):
+                stoplist.add(self.settings.stop_list, who, source)
+        except stoplist.Unreadable:
+            if failed is None:
+                raise
+        if failed is not None:
+            raise failed
+
+    def list_error(self, tool_name, args):
+        self.error("stop_list_unreadable", tool_name, args)
+        return {"action": "block", "message": "Gatekeeper: stop_list_unreadable. Send blocked. The shared STOP list (the file "
+                "in the setting stop_list) can't be read or added to, so nobody can tell who said STOP. No approval gets "
+                "past this; the owner repairs the file."}
 
     def evaluate(self, db, send, now):
         hard = (self.stopped(db, approval.recipient_forms(send.recipient) + approval.handle_forms(send.recipient)) or
@@ -231,6 +252,8 @@ class Gatekeeper:
                                                                                default=str),
                                         "approved:" + ask_id, "pass", self.now().timestamp())
                         return self._pass_released(tool_name, args)
+        except stoplist.Unreadable:
+            return self.list_error(tool_name, args)
         except Exception:
             logger.warning("Gatekeeper approval lookup failed; the send stays held.")
         return {"action": "block", "message": approval.ask_hint(key, ", ".join(sorted(set(rules))),
@@ -275,6 +298,8 @@ class Gatekeeper:
             if outcome == "block" and "suppressed" not in reasons:
                 return self.release(tool_name, args, reasons)
             return directive(outcome, reasons, key)
+        except stoplist.Unreadable:
+            return self.list_error(tool_name, args)
         except Exception:
             return self.error("gate_error", tool_name, args)
 

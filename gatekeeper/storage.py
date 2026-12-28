@@ -30,9 +30,55 @@ def suppression_id(value):
     return body_hash(canonical_recipient(value).casefold())
 
 
+def _digits(value):
+    return "".join(str(unicodedata.digit(c, c)) for c in unicodedata.normalize("NFKC", str(value)))
+
+
+def full_number(value):
+    """``+`` and every digit of a number however it is written (10 digits are taken as +1), else None."""
+    text = _digits(value).strip()
+    digits = re.sub(r"\D", "", text)
+    if not re.fullmatch(r"\+?[\d\s()._/-]+", text) or not 10 <= len(digits) <= 15:
+        return None
+    return "+" + (digits if text.startswith("+") or len(digits) > 10 else "1" + digits)
+
+
+def is_plain_number(value):
+    """One whole number and nothing else: +country code, or a US number of 10 digits or 1 and 10 digits."""
+    text = _digits(value)
+    digits = re.sub(r"\D", "", text)
+    if not re.fullmatch(r"\+?\(?\d[\d ()._/-]*", text) or not 10 <= len(digits) <= 15:
+        return False
+    return len(digits) == 11 if digits[0] == "1" and (text[0] == "+" or len(digits) != 10) else text[0] == "+" or len(digits) == 10
+
+
+def is_plain_email(value):
+    return bool(re.fullmatch(r"[^@\s<>,;:\"']+@[^@\s<>,;:\"']+\.[^@\s<>,;:\"']+", str(value))) and not service_address(value)
+
+
+def service_address(value):
+    """A chat service's own name for somebody (WhatsApp's 1202...@s.whatsapp.net). It is not an email."""
+    return bool(re.search(r"@(?:(?:[\w-]+\.)*whatsapp\.net|[cg]\.us|lid|broadcast|newsletter)\s*$", str(value), re.I))
+
+
+def stop_forms(value):
+    """What a STOP is stored under: the text itself, and for a number its full form."""
+    text = str(value).strip()
+    number = full_number(re.sub(r"(?::\d{1,3})?@.*$", "", text, flags=re.S))
+    out = []
+    for form in (text, number):
+        try:
+            out.append(canonical_recipient(form))
+        except ValueError:
+            continue
+    if not out:
+        raise ValueError("invalid recipient")
+    return list(dict.fromkeys(out))
+
+
 def is_address(value):
     """A phone number or an email address: a STOP is stored under these."""
-    text = "".join(str(unicodedata.digit(c, c)) for c in unicodedata.normalize("NFKC", str(value)))
+    text = _digits(value)
     return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", text)) or (
         re.fullmatch(r"\+?[\d\s()._/-]+", text) is not None and 10 <= len(re.sub(r"\D", "", text)) <= 15
         and not text.startswith("-"))
@@ -83,7 +129,8 @@ class Ledger:
 
     @staticmethod
     def optout(db, recipient):
-        db.execute("INSERT OR IGNORE INTO suppressions VALUES (?)", (suppression_id(recipient),))
+        for form in stop_forms(recipient):
+            db.execute("INSERT OR IGNORE INTO suppressions VALUES (?)", (suppression_id(form),))
 
     @staticmethod
     def log(db, channel, recipient, thread, message, rule, outcome, at):

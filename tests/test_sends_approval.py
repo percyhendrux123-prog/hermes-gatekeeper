@@ -198,7 +198,7 @@ def test_owner_answer_on_forwarded_ask_releases(tmp_path):
     key = key_of(UNINSPECTABLE)
     ledger_rows(led, ask("ASK-00000009", key, frm="default", item=2), verdict("ASK-00000009", v="forward", frm="default"),
                 {"row": "owner_answer", "ask_id": "ASK-00000009", "verdict": "approve", "by": "owner",
-                 "quote": "yes send it", "t": NOW.timestamp() - 10})
+                 "quote": "yes ASK-00000009", "t": NOW.timestamp() - 10})
     assert make(tmp_path, approvals_ledger=str(led)).before("terminal", UNINSPECTABLE) is None
 
 
@@ -251,23 +251,23 @@ def test_ledger_off_keeps_the_old_block(tmp_path):
 
 @pytest.mark.parametrize("command", [
     "hermes send -t push \"Axiom: test\" 2>&1 | tail -5",
-    "imsg send --chat-id 54 --text \"$(cat /etc/hosts)\"",
+    "imsg send --chat-id 7 --text \"$(cat /etc/hosts)\"",
     "imsg send --to \"+1 (555) 010-0100\" --text 'done'",
 ])
 def test_owner_channel_passes_without_ask(tmp_path, command):
-    gk = make(tmp_path, owner_targets=["push", "chat:54", "+15550100100"])
+    gk = make(tmp_path, owner_targets=["push", "chat:7", "+15550100100"])
     assert gk.before("terminal", {"command": command}) is None
 
 
 @pytest.mark.parametrize("command", [
     "hermes send -t push 'a' && imsg send --chat-id 35 --text 'b'",   # one send is not the owner's
-    "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['imsg','send','--chat-id','54'])\nEOF",  # inside code
+    "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['imsg','send','--chat-id','7'])\nEOF",  # inside code
     "gws gmail users messages send --json \"$(cat /etc/hosts)\"",      # mail is never an owner channel
     "hermes send 'no target'",
-    "export HOME=/Users/x; imsg send --chat-id 54 --text \"$(cat /etc/hosts)\"",  # two commands
+    "export HOME=/Users/x; imsg send --chat-id 7 --text \"$(cat /etc/hosts)\"",  # two commands
 ])
 def test_owner_list_does_not_cover_other_sends(tmp_path, command):
-    gk = make(tmp_path, owner_targets=["push", "chat:54"])
+    gk = make(tmp_path, owner_targets=["push", "chat:7"])
     assert gk.before("terminal", {"command": command})["action"] == "block"
 
 
