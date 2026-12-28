@@ -726,9 +726,14 @@ def fits_rule(command, words):
         else w == rule for w, rule in zip(said, words))
 
 
+_HOURS = re.compile(r"((?:[01][0-9]|2[0-3]):[0-5][0-9])-((?:[01][0-9]|2[0-3]):[0-5][0-9])")
+STANDING_TTL_H = 24  # front-desk counts one that is still waiting for a day, so it may not wait longer
+
+
 def stands(verdict, answers, refused, command, now):
     """A send under a standing approval: the owner said yes to this exact rule, has not taken it back, it hasn't
-    run out, and the command is the rule's. How often and when it may be used is front-desk's part."""
+    run out, it is within the rule's hours on this computer's clock, and the command is the rule's. How often it may
+    be used is front-desk's part."""
     rule_ask = verdict.get("standing_ask")
     answer = answers.get(rule_ask) if isinstance(rule_ask, str) else None
     if not answer or rule_ask.upper() in refused or verdict.get("by") != "standing":
@@ -742,9 +747,14 @@ def stands(verdict, answers, refused, command, now):
             or rule["standing"] != verdict.get("standing"):
         return False
     try:
-        if datetime.fromtimestamp(now).date() > date.fromisoformat(rule["ends"]) or float(answer["t"]) > float(verdict["t"]):
+        here = datetime.fromtimestamp(now)
+        if here.date() > date.fromisoformat(rule["ends"]) or float(answer["t"]) > float(verdict["t"]):
             return False
-    except (KeyError, TypeError, ValueError):
+        if "hours" in rule:
+            opens, closes = _HOURS.fullmatch(rule["hours"]).groups()
+            if not opens <= here.strftime("%H:%M") < closes:
+                return False
+    except (AttributeError, KeyError, TypeError, ValueError):
         return False
     return fits_rule(command, rule.get("command"))
 
@@ -753,7 +763,7 @@ def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=No
     """Ask ids with a live, signed approve for this send_key, oldest first (pure read).
 
     Only signed rows count, and the binding to the send comes from the signed verdict's own
-    ``send_keys`` (the ask row is unsigned and ignored). Self-approval counts only when front-desk
+    ``send_keys`` (the ask row is ignored). Self-approval counts only when front-desk
     marked it ``self_approved`` for an ask filed by a kanban worker."""
     now = time.time() if now is None else now
     if sign_key is None:
@@ -799,7 +809,7 @@ def find_approvals(ledger_path, key, *, approver="default", ttl_hours=24, now=No
             granted = float(answer.get("t") or 0)
         else:
             continue
-        if 0 <= now - granted <= ttl_hours * 3600:
+        if 0 <= now - granted <= (min(ttl_hours, STANDING_TTL_H) if standing else ttl_hours) * 3600:
             found.append((granted, ask_id))
     return [a for _, a in sorted(found)]
 

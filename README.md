@@ -361,8 +361,10 @@ Off unless you set both `approvals_ledger` and `approvals_key`. The
    A signed no is final, also after a yes.
 
 A **standing approval** lets one kind of send through without a new question each time. It counts only while your own signed
-yes to that exact rule is in the ledger, you haven't taken it back with `no ASK-...`, its end date hasn't passed, and the command is the
-rule's word for word. Only a `<file>` or `<text>` word may differ. Front-desk checks how often and when it may be used. STOP still beats it.
+yes to that exact rule is in the ledger, you haven't taken it back with `no ASK-...`, its end date hasn't passed, the rule's hours are open
+at the moment the send goes (by this computer's clock), and the command is the rule's word for word. Only a `<file>` or `<text>` word may
+differ. Once let through it can wait a day at most, whatever `approval_ttl_hours` says. Front-desk checks how often it may be used and which
+folder its files come from. STOP still beats it.
 
 The approver cannot approve its own ask; the one exception is an ask filed by a kanban worker
 that front-desk marked `self_approved`. A send with a variable, a pipe, a relative path or any other

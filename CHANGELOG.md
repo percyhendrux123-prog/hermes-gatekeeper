@@ -9,7 +9,7 @@
 - `/gatekeeper link <handle> <number, email or nobody>`: an approved send to a handle needs to know whose it is, so a STOP on the person covers it. A Gmail reply, a saved draft or a send with no named recipient can no longer be released.
 - STOP matches a number however it is written (with or without `+1`, dots, `_`, `/`, other scripts' digits), on plain sends too, and covers everyone in a chat named by `--chat-id`, `--chat-guid` or `--chat-identifier`, quoted or not.
 - `stop_list`: one STOP list shared by every profile, the send door and your own scripts. A STOP is saved in the profile first, then shared. `python3 -m gatekeeper.stoplist check` says ok only for a person or chat it can fully name; `export` copies the STOPs a profile already holds.
-- Approvals contract 2, shared with front-desk 0.5.0: a no is final, and standing approvals the owner turned on count for exactly the command they name.
+- Approvals contract 2, shared with front-desk 0.5.0: a no is final, and standing approvals the owner turned on count for exactly the command they name, within their hours when the send goes, for a day at most.
 - `python3 -m gatekeeper.hashes <script>` lists every file a trusted script uses; each needs its own line.
 - Reading one call is limited to 8 seconds, 300 project files and 8 MB of expanded text. Past that the call is held.
 - A venv made and used in one command is no longer held.

@@ -114,6 +114,31 @@ def test_a_standing_approval_covers_nothing_else(tmp_path, name):
     assert gk.before("terminal", args)["action"] == "block"
 
 
+def clock(minutes):
+    """The rule's clock is this computer's own, so the hours are built around the test's NOW."""
+    return (datetime.fromtimestamp(T) + timedelta(minutes=minutes)).strftime("%H:%M")
+
+
+@pytest.mark.parametrize("hours,goes", [((-1, 1), True), ((0, 1), True), ((-2, -1), False), ((-1, 0), False), ((1, 2), False)])
+def test_the_rules_hours_are_checked_when_the_send_goes(tmp_path, hours, goes):
+    gk, args = standing(tmp_path, rule={"hours": "-".join(map(clock, hours))})
+    assert (gk.before("terminal", args) is None) == goes
+
+
+@pytest.mark.parametrize("hours", ["", "always", "8-21", "25:00-26:00", None, ["00:00", "23:59"], "00:00-23:59 "])
+def test_hours_nobody_can_read_hold_the_send(tmp_path, hours):
+    gk, args = standing(tmp_path, rule={"hours": hours})
+    assert gk.before("terminal", args)["action"] == "block"
+
+
+def test_a_standing_approval_waits_a_day_at_most(tmp_path):
+    """Front-desk counts one that may still go; a longer wait here would let two go in one day."""
+    from gatekeeper.config import Settings
+    gk, args = standing(tmp_path, row={"t": T - 25 * 3600}, answered={"t": T - 26 * 3600})
+    gk.settings = Settings.parse({"approvals_ledger": gk.settings.approvals_ledger, "approvals_key": gk.settings.approvals_key, "approval_ttl_hours": 168})
+    assert gk.before("terminal", args)["action"] == "block"
+
+
 def test_stop_beats_a_standing_approval(tmp_path):
     gk, args = standing(tmp_path, command=f"imsg send --to {BEN} --text hi", rule={"command": ["imsg", "send", "--to", BEN, "--text", "<text>"]})
     gk.command(f"optout {BEN}", platform="cli")
