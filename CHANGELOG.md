@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- `mode: log` writes every decision and lets the call through; `enforce` stays the default.
+- `gws gmail` sends are read like the others. Replies, draft sends and uploads are blocked because the recipient or text is hidden.
+- A command that only mentions a send (a search, quoted text, a heredoc to a file) is no longer blocked. Sends inside substitutions, launchers, loops, `ssh`, and shell or Python code in a terminal call are.
+- `owner_targets`: plain sends to the owner's own channels pass without an ask. Default empty.
+- `approvals_ledger`, `approvals_key`, `approver_profile`, `approval_ttl_hours`, `ask_command`: a blocked send can run once on a signed approval bound to the exact command and body files. Default off. A STOP is never overridden, and a send that names no recipient can't be released.
+- README corrected: it now lists the approvals ledger, the key file, body files and the Messages chat member list as things the plugin reads.
+
 ## 0.1.0
 
 - Deterministic absolute suppression (case-insensitive), per-channel consent and recipient-local quiet-hour rules.

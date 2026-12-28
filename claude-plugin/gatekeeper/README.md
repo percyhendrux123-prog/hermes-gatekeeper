@@ -131,7 +131,7 @@ Where Claude Code can't do what the Hermes plugin does, or where I haven't check
 - **Subagents.** I did not test whether subagent tool calls reach the hook.
 - **Time.** Quiet hours are tested with an injected clock, not in a live run at night.
 - **Not an egress firewall or sandbox.** Same as the Hermes plugin.
-- **No parity claim.** The engine's 439 Hermes tests pass in the repo, and the engine files here are identical to that code. The Claude Code side is covered by the new tests listed below and one headless run, nothing more.
+- **No parity claim.** The engine's Hermes tests pass in the repo, and the engine files here are identical to that code. The Claude Code side is covered by the new tests listed below and one headless run, nothing more.
 - **Not on the plugin directory.** The plugin has command hooks and scripts, so it installs from GitHub.
 
 ## Try it with no install

@@ -7,21 +7,23 @@
 - **What it does:** checks the outbound messages it recognizes against the owner's rules (consent, STOP, quiet hours, no double texts, approved wording) before they send. The agent drafts; Hermes, not this plugin, does any permitted send and owns the approval prompt.
 - **Why it matters:** a message to a person can't be taken back, so the rules run in code before the send instead of in the model's judgment.
 - **Install:** `hermes plugins install hermes-gatekeeper && hermes plugins enable hermes-gatekeeper` (official Hermes plugin catalog).
-- **Tests:** 439 pass with `pytest -q` (checked 2026-12-03 on Python 3.12). Not run against live messaging platforms.
+- **Tests:** `pytest -q -W error` runs in CI on Linux and macOS, Python 3.11 to 3.13. Not run against live messaging platforms.
 
 **Gatekeeper enforces rules the owner configures; not legal advice and not a compliance guarantee.**
 
 **Read "What it gates, and what it does not" before relying on it.** In a stock Hermes
 agent turn the model has no `send_message` tool, so the call this plugin practically
-sees is a literal `hermes send …` / `imsg send …` run through the `terminal` tool.
-Those are checked in full (suppression, consent, quiet hours, threading, wording).
+sees is a literal `hermes send …`, `imsg send …` or `gws gmail` send run through the
+`terminal` tool. Those are checked in full (suppression, consent, quiet hours, threading,
+wording).
 Other tools whose *names* look like a send (connector, MCP and plain tools, and a
 `cronjob_manage` create/update/run with a delivery target) are **not** checked for
-consent, STOP or quiet hours; they only require owner approval. Browser or
-computer-use driving of an app and scripts that send from inside `python -c` or
-`execute_code` are not seen at all.
+consent, STOP or quiet hours; they only require owner approval. A send Gatekeeper can see
+inside shell wrapping or a `python -c` / heredoc script in the `terminal` tool is blocked as
+uninspectable. Browser or computer-use driving of an app, and a subprocess started from inside
+`execute_code`, are not seen at all.
 
-Version 0.1.0. Checked against Hermes v0.23.0 with the real plugin loader, hook
+Version 0.2.0. Version 0.1.0 was checked against Hermes v0.23.0 with the real plugin loader, hook
 dispatcher and agent loop (scripted local model, stub send executables, invented
 contacts); it has not been run against live messaging platforms. The send-looking-tool
 escalation was tested with unit tests against synthetic hook contexts, not on a running
@@ -46,8 +48,8 @@ and the local-owner `/gatekeeper` command. It registers no model tools, middlewa
 transport, background job or core override.
 
 * **What a live agent turn actually reaches.** The model-callable tool that can
-  send is `terminal`: Gatekeeper inspects literal `hermes send` and `imsg send`
-  commands there (including calls to `terminal` made from inside `execute_code`
+  send is `terminal`: Gatekeeper inspects literal `hermes send`, `imsg send` and `gws gmail`
+  send commands there (including calls to `terminal` made from inside `execute_code`
   scripts, which Hermes also routes through the hooks). Hermes's `send_message` is
   **not currently registered** as a model-callable tool (see `toolsets.py` and the
   note at the top of `tools/send_message_tool.py` in Hermes). Gatekeeper still
@@ -98,9 +100,9 @@ transport, background job or core override.
   and neither does a `run` of an existing job (its stored delivery target is not in the
   call) or a `create` that omits `deliver` (the host then addresses the originating
   chat).
-* **Not reached at all:** browser/computer-use driving of a messaging app; a script
-  that sends from inside `execute_code`, `python -c` or any other subprocess (it is not
-  seen as a send); platform tools whose names do not match the vocabulary; and any tool
+* **Not reached at all:** browser/computer-use driving of a messaging app; a subprocess
+  started from inside `execute_code`; a script file that already exists on disk and sends when
+  it is run (`python script.py`, `./send.sh`, `make`); platform tools whose names do not match the vocabulary; and any tool
   with an unrelated name. Direct helper use by the CLI, cron, notifier or adapters is not
   a tool-hook call. Ordinary gateway replies and streaming are not gated. Under
   `--yolo`, `approvals.mode: off` and `hermes -z` the host auto-approves every `approve`
@@ -123,8 +125,14 @@ transport, background job or core override.
   pipelines and compound commands are blocked.
   Expansion-bearing characters (`$`, backticks, `*?[]{}~`) and raw newlines/continuations
   are conservatively blocked **even when quoted**, rather than approximating shell
-  expansion. `hermes send --list` remains read-only. Mentioning a recognized send
-  inside another command can also overblock.
+  expansion. `hermes send --list` remains read-only.
+* `gws gmail +send` and `+forward` are read from literal `--to`, `--cc`, `--bcc` and `--body`;
+  `gws gmail users messages send` from the To/Cc/Bcc headers and text inside a literal `--json`
+  body. Replies, draft sends and uploads hide the recipient or the text, so they are blocked.
+* **Running a send versus mentioning one.** `grep "imsg send" notes.md` or writing the words to a
+  file is not a send. A send inside `$(...)`, `xargs`, `env`, `ssh`, a loop, a heredoc to an
+  interpreter, or Python that starts a process is. When Gatekeeper can't tell and the command
+  names a send, it blocks. This reads text; it can be fooled by a command built to hide.
 * Deferred `tool_call` / `multi_tool_use.parallel` batches are recursively checked;
   the strictest decision wins. Malformed/oversized/deep batches block. Leaves are
   checked again; the outer batch does not create duplicate send reservations.
@@ -162,6 +170,8 @@ known identity. `require_consent: true` blocks unrecorded alternate addresses.
 | Not an exact owner-filled approved template | **approve** |
 | Send-looking tool Gatekeeper cannot parse (connector, MCP, plain name, cron delivery) | **approve**; consent, STOP and quiet hours are *not* checked |
 | Every applicable rule passes | no Gatekeeper veto; other Hermes guards still apply |
+| A send to a channel on `owner_targets`, and nobody else | passes; the text is not inspected |
+| A blocked send with a signed approval for that exact command | passes **once**; never past a STOP |
 | Invalid settings, unreadable/corrupt storage, log failure or evaluation error | **block** recognized sends |
 
 `block` outranks `approve`. The default permitted window is **08:00 inclusive to
@@ -234,7 +244,21 @@ stop_keywords: [STOP, STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT]
 escalate_unrecognized_sends: true
 extra_send_tool_patterns: ["mcp__acme__*push*"]
 allow_tools: ["connectors__gmail__send_email"]
+mode: enforce
+approvals_ledger: ""
+approvals_key: ""
+approver_profile: default
+approval_ttl_hours: 24
+ask_command: ""
+owner_targets: []
 ```
+
+* `mode: log` checks every call the same way, writes what it would have done to the log and to
+  `shadow.jsonl`, and lets every call through, STOP included. Use it only to measure.
+* `owner_targets` (default empty) lists your own channels, for example `chat:54` or your number. A
+  plain send whose every recipient is on the list passes without consent, quiet hours or wording
+  checks. The list covers one simple command, with no variables or chained commands.
+* The approval settings are explained next.
 
 * `escalate_unrecognized_sends` (default `true`) turns the send-looking-name approval
   and the `cronjob_manage` delivery approval on or off together. Turning it off removes
@@ -250,6 +274,29 @@ allow_tools: ["connectors__gmail__send_email"]
 * Invalid values (a non-boolean switch, a non-list, an empty, padded or over-long
   entry) make the whole settings block invalid: recognized sends are blocked until it is
   fixed, and the name-based escalation keeps running on its defaults.
+
+#### Letting one blocked send through
+
+Off unless you set both `approvals_ledger` and `approvals_key`. The
+[front-desk](https://github.com/percyhendrux123-prog/hermes-front-desk) plugin writes both files.
+
+1. The block message gives the agent a `send_key`. It is a hash of the exact command, its working
+   directory and the bytes of every body file it names.
+2. The agent asks for approval with that key. The profile named in `approver_profile` approves or
+   refuses, or passes the question to you.
+3. An approval counts only if its row is signed with the key file, names this `send_key`, is at
+   most `approval_ttl_hours` old and has not been used. Then the identical command runs once.
+
+The approver cannot approve its own ask; the one exception is an ask filed by a kanban worker
+that front-desk marked `self_approved`. A send with a variable, a pipe, a relative path or any other
+part Gatekeeper cannot pin down can't be approved, and neither can one that names no recipient.
+STOP is checked again before release, on every number and address in the command and its body files.
+For `imsg --chat-id N` that means reading who is in the chat from the Messages database; if it can't
+be read, the send stays blocked. Anyone who can read the key file can sign an approval, so keep it
+0600 and away from agents; Gatekeeper refuses a key that others can read.
+
+`ask_command` replaces the tool name in the block message with a command of your own, for profiles
+that don't load front-desk.
 
 Template variables come **only** from local-owner recipient records, never tool
 arguments/model-provided fill values. `$topic` and `${topic}` are simple string
@@ -290,7 +337,7 @@ active-profile data directory; Gatekeeper does not reconstruct home from raw
 `HERMES_HOME`, read credential/config files or import `hermes_cli` internals.
 It creates `data.db` there with owner-only permissions (directory 0700, file 0600),
 using SQLite transactions and explicitly closed connections. Permission/storage
-errors fail closed. Linux/macOS only; no cross-profile/shared-ledger override.
+errors fail closed. Linux/macOS only.
 
 Each gated decision records UTC epoch time, channel, SHA-256 recipient/thread IDs,
 message SHA-256, stable rule and outcome. Uninspectable calls use an unresolved
@@ -318,13 +365,19 @@ observation failure, repair/reload is required. Normal expected rejections do no
 poison service health. Decision outcomes are policy decisions, not delivery receipts
 or proof that a human approved.
 
-**No network calls, subprocesses, model calls, telemetry, credential reads, external
-file scans or background jobs are made by the plugin itself.** It reads only its
-settings via `ctx`, hook arguments/results/inbound snapshots in memory, and its own
-persistent data. Error messages/log lines never echo tool arguments or exception
+**No network calls, subprocesses, model calls, telemetry or background jobs are made by the
+plugin itself.** It reads its settings via `ctx`, hook arguments/results/inbound snapshots in
+memory, and its own persistent data. With the approval settings on it also reads the approvals
+ledger, the signing key (never logged), the body files a command names (up to 4 MB each), and, for
+`--chat-id` only, the member list of that chat in `~/Library/Messages/chat.db` (or
+`GATEKEEPER_CHAT_DB`), read-only. Message text in that database is never read. Error messages/log lines never echo tool arguments or exception
 text. It cannot repair a host that fails to load/register the plugin, intercept
 unseen execution paths, or guarantee an audit write when storage itself is broken;
 recognized sends are blocked in the latter case.
+
+## Security
+
+Report a way past a rule privately: see [SECURITY.md](SECURITY.md).
 
 ## Contributor workflow (local checkout, not the catalog install path)
 

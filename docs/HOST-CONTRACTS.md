@@ -7,8 +7,7 @@ Gatekeeper uses only public Hermes plugin interfaces:
   [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)).
 - `plugins.plugin_storage.plugin_data_dir` for active-profile storage
   (`<hermes home>/plugin-data/hermes-gatekeeper/`). Home selection stays inside
-  Hermes's storage helper; the plugin never reads `HERMES_HOME`, config or credential
-  files, and imports nothing from `hermes_cli`.
+  Hermes's storage helper; the plugin never reads `HERMES_HOME` or config files, and imports nothing from `hermes_cli`.
 - `pre_tool_call` directives: `{"action":"block","message":…}` vetoes; `{"action":
   "approve","message":…,"rule_key":…}` asks the host's human-approval gate. `block`
   outranks `approve`. Keywords received: `tool_name`, `args`, `task_id`, `session_id`,
@@ -36,7 +35,7 @@ through `handle_function_call`, which fires `pre_tool_call`). The following are 
 parsed: `cronjob_manage` delivery, `connectors__<app>__<tool>` connector tools,
 `mcp__<server>__<tool>` MCP tools (`mcp_<server>_<tool>` in older spelling), platform
 tools (Discord, A2A, …), UI automation, and a send made from inside a script
-(`subprocess` in `python -c` or `execute_code`).
+(a script file on disk, or `subprocess` in `execute_code`).
 
 Connector and MCP tool calls do fire `pre_tool_call` under those prefixed names
 (`tools/connectors/gateway/names.py`, `tools/mcp_tool_schema.py` in the Hermes source),
