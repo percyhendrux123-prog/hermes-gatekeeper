@@ -289,7 +289,7 @@ Off unless you set both `approvals_ledger` and `approvals_key`. The
 
 The approver cannot approve its own ask; the one exception is an ask filed by a kanban worker
 that front-desk marked `self_approved`. A send with a variable, a pipe, a relative path or any other
-part Gatekeeper cannot pin down can't be approved, and neither can one that names no recipient.
+part Gatekeeper cannot pin down can't be approved, and neither can one with no number or address anywhere in it.
 STOP is checked again before release, on every number and address in the command and its body files.
 For `imsg --chat-id N` that means reading who is in the chat from the Messages database; if it can't
 be read, the send stays blocked. Anyone who can read the key file can sign an approval, so keep it

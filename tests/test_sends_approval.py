@@ -3,9 +3,12 @@ Python that only mentions a send is not a send.
 
 Run: pytest -q tests/test_sends_approval.py
 """
+import base64
 import json
 import sqlite3
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -64,7 +67,18 @@ def verdict(ask_id, v="approve", by="default", t=None, frm="helper"):
             "t": NOW.timestamp() - 30 if t is None else t}
 
 
-UNINSPECTABLE = {"command": "gws gmail users messages send --params '{\"userId\":\"me\"}' --json \"$(cat /etc/hosts)\""}
+
+
+def _mail_file():
+    """A Gmail body file with a made-up recipient inside its raw message."""
+    raw = base64.urlsafe_b64encode(b"To: demo@example.com\r\nSubject: Demo\r\n\r\nDemo notice.").decode()
+    path = Path(tempfile.mkdtemp(prefix="gk-body-")) / "mail.json"
+    path.write_text(json.dumps({"raw": raw}))
+    return path
+
+
+MAIL = _mail_file()
+UNINSPECTABLE = {"command": "gws gmail users messages send --params '{\"userId\":\"me\"}' --json \"$(cat " + str(MAIL) + ")\""}
 
 
 def key_of(args):
