@@ -303,6 +303,8 @@ def _py_list_may_send(node, code):
     if any(isinstance(e, ast.Starred) for e in elts):
         return bool(CODE_MENTION.search(code))  # [*cmd, ...]: cannot read the argv
     if all(v is not None for v in literal):
+        if program in {"imsg", "hermes", "hermes-agent"} and _flag_present(literal[1:], {"-h", "--help", "--list", "-l"}):
+            return False  # hermes send --list: a read, as on the command line
         if executes_send(shlex.join(literal), 1):
             return True
         if program in _HARMLESS_HEADS:

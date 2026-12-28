@@ -151,6 +151,8 @@ HARMLESS = [
     "case \"$1\" in a) echo a;; *) echo b;; esac",
     "echo $((1+2)); (( x = 3 )); [[ -n \"$HOME\" && 1 -lt 2 ]] && echo ok",
     "make -n; npm run lint",
+    "python3 -c \"import subprocess; subprocess.run(['hermes', '-p', 'demo', 'send', '--list'])\"",
+    "python3 -c \"import subprocess; subprocess.run(['gws','gmail','users','messages','get','--params', p])\"",
     "gws gmail users messages list --params '{\"userId\":\"me\"}'",
 ]
 

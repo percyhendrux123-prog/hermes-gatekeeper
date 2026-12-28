@@ -30,6 +30,7 @@ class Settings:
     owner_targets: tuple = ()
     # program text: read script files a command runs, pin them by hash at run time, and
     # the owner's own sending scripts, as {absolute path: sha256}.
+    unread_programs: str = "hold"
     check_scripts: bool = True
     pin_scripts: bool = True
     trusted_scripts: dict = field(default_factory=dict)
@@ -56,6 +57,8 @@ class Settings:
         if (not isinstance(result.owner_targets, (list, tuple)) or len(result.owner_targets) > 32 or
                 any(not isinstance(v, str) or not v.strip() or len(v) > 128 for v in result.owner_targets)):
             raise ValueError("invalid owner targets")
+        if result.unread_programs not in ("hold", "log"):
+            raise ValueError("unread_programs must be hold or log")
         if type(result.check_scripts) is not bool or type(result.pin_scripts) is not bool:
             raise ValueError("check_scripts and pin_scripts must be bool")
         if not isinstance(result.trusted_scripts, dict) or len(result.trusted_scripts) > 256 or any(

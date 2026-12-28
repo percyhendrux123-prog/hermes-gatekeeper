@@ -8,7 +8,7 @@ from threading import Event
 
 from . import approval, consent, double_text, escalate, history, quiet_hours, suppression, wording
 from .classify import Context, Uninspectable, Unread, classify
-from .programs import pinned
+from .programs import SEND, pinned
 from .storage import body_hash
 
 logger = logging.getLogger("hermes-gatekeeper")
@@ -76,6 +76,14 @@ class Gatekeeper:
 
     def unread(self, why, tool_name, args):
         """Program text that sends or can't be read. No approval binds to text nobody has seen."""
+        if why != SEND and getattr(self.settings, "unread_programs", "hold") == "log":
+            try:
+                with self.ledger.transaction() as db:
+                    self.ledger.log(db, "unresolved", "unresolved", "", json.dumps([tool_name, args], sort_keys=True, default=str),
+                                    "unread_program", "pass", self.now().timestamp())
+                return None
+            except Exception:
+                logger.warning("Gatekeeper could not record an unread program; the call stays held.")
         self.error("unread_program", tool_name, args)
         return {"action": "block", "message": f"Gatekeeper: held, because {why}. Nothing ran. Write the command out with its "
                 "real values, or put it in a script file and run that by its full path. If it is a script the owner "

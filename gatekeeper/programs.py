@@ -128,6 +128,7 @@ class Shared:
         self.trusted, self.path = dict(trusted or {}), path
         self.steps = self.reads = self.read_bytes = self.temps = 0
         self.edits, self.modules = [], set()
+        self.rewritten = []  # folders where this command unpacked or patched files the gate can't name
         self.stack = []
 
 
@@ -190,6 +191,8 @@ class Scan:
             return self.value(name)
         known = self.value(name)
         if isinstance(known, tuple) or U in known:
+            if "$(" in rest or "`" in rest:
+                self.text(self._parts(rest))
             return U
         if rest[0] in ":-=+?":
             op = rest[1:2] if rest[0] == ":" else rest[0]
@@ -251,7 +254,8 @@ class Scan:
             if quoted or not split:
                 cur = (cur or "") + got
                 continue
-            pieces = re.split(r"[ \t\n]+", got)
+            ifs = self.vars.get("IFS")
+            pieces = re.split("[" + re.escape(ifs) + "]+" if isinstance(ifs, str) and ifs and U not in ifs else r"[ \t\n]+", got)
             for n, piece in enumerate(pieces):
                 if n and cur is not None:
                     out.append(cur)
@@ -330,6 +334,7 @@ class Scan:
     def tokens(self, tokens, stdin):
         printed, words, redirs = [], [], []
         source, chosen = stdin, False  # stdin of the current command; an earlier side of || already printed
+        groups, grouped = [], None  # where each open ( or { began to print; what the one just closed printed
         end, at = tokens + [("op", "\n")], 0
         while at < len(end):
             token = end[at]
@@ -346,11 +351,32 @@ class Scan:
                 redirs.append(token[1:])
                 continue
             op = token[1]
-            if op in {"(", ")"} and not words and not redirs:
-                if op == ")":
-                    source = U if source is not None else None
+            bare = self._bare(words[0]) if words else ""
+            if op == "(" and not words:
+                groups.append(len(printed))
                 continue
-            if words or redirs:
+            for _ in range(len(words)):
+                if self._bare(words[0]) != "{":
+                    break
+                groups.append(len(printed))
+                words.pop(0)
+            if words and bare in {"done", "fi", "esac"} and op in {"|", "|&"}:
+                grouped = U
+            if words and bare == "}" or op == ")":
+                if op == ")" and words and bare != "}":
+                    printed.append(self.simple(words, redirs, source))
+                    words, redirs = [], []
+                start = groups.pop() if groups else 0
+                grouped = "".join(printed[start:])
+                if op == ")":
+                    source = stdin
+                    continue
+            if grouped is not None and op in {"|", "|&"} and (not words or bare in {"}", "done", "fi", "esac"}):
+                if redirs or len(words) > 1:
+                    self.simple(words, redirs, source)
+                out, grouped, words, redirs = grouped, None, [], []
+            elif words or redirs:
+                grouped = None
                 out = self.simple(words, redirs, source)
                 words, redirs = [], []
             elif op == "\n":
@@ -400,7 +426,9 @@ class Scan:
                 self.text(parts)
         words = list(words)
         while words and self._bare(words[0]) in KEYWORDS:
-            words.pop(0)
+            timed = self._bare(words.pop(0)) == "time"
+            while timed and words and self._bare(words[0]) in {"-p", "--"}:
+                words.pop(0)
         head = self._bare(words[0]) if words else ""
         if head in {"for", "select"}:
             return self.loop(words)
@@ -615,6 +643,8 @@ class Scan:
         made = self.shared.files.get(path)
         if isinstance(made, Copy):
             path, made = made.path, self.shared.files.get(made.path)
+        if made is None and any((path + "/").startswith(folder.rstrip("/") + "/") for folder in self.shared.rewritten):
+            raise Hold(TEXT)  # an archive or a patch the gate can't read may just have replaced it
         for edit in self.shared.edits + ([made.edit] if isinstance(made, Edited) else []):
             self.edit_words(edit)
         if isinstance(made, (str, Edited)):
@@ -776,8 +806,15 @@ class Scan:
             raise Hold(SEND)
         if U in text and any(U in str(getattr(n, "id", "")) + str(getattr(n, "attr", "")) for n in ast.walk(tree)):
             raise Hold(TEXT)
-        if re.search(r"\bwrite(?:_text|_bytes|lines)?\s*\(", text):
+        if re.search(r"\bwrite(?:_text|_bytes|lines)?\s*\(|\bshutil\b|\b(?:rename|replace)\s*\(", text):
             self.shared.edits.append(text)  # it may change a script that runs later in this command
+            for node in ast.walk(tree):
+                if isinstance(node, ast.BinOp):
+                    self.shared.edits.append(self.constant(node))
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) < 300 and "\n" not in node.value:
+                    path = self.path(node.value)
+                    if path and os.path.splitext(path)[1] in {*EXTENSIONS, ".sh"} and os.path.isfile(path):
+                        self.shared.edits.append(self.contents(node.value))
         folder = os.path.dirname(real) if real else self.cwd
         self.names = _py_aliases(tree)
         self.constants = {}
@@ -928,6 +965,12 @@ class Scan:
             if literal is None or call.group(3) or call.group(6):
                 raise Hold(SEND if MENTION.search(plain) else TEXT)
             self.shell(re.sub(r"\\(.)", r"\1", literal))
+        for call in re.finditer(r'\b(?:do script|write text)\s*("((?:[^"\\]|\\.)*)"(\s*&)?)?', plain):
+            if call.group(2) is None or call.group(3):
+                raise Hold(SEND if MENTION.search(plain) else TEXT)
+            self.shell(re.sub(r"\\(.)", r"\1", call.group(2)))
+        if re.search(r"\brun (?:the )?shortcut\b|\brun workflow\b", bare, re.I):
+            raise Hold(OTHER)
         if re.search(r"\brun script\b|\bload script\b|\bNSTask\b|\$\.system\b|\bNSAppleScript\b", plain):
             raise Hold(OTHER)
         if U in re.sub(r'"(?:[^"\\]|\\.)*"', "", plain):
@@ -1136,6 +1179,8 @@ class Scan:
 
     def interpreter_code(self, language, args, stdin):
         texts, i = [], 0
+        if language in {"perl", "ruby"} and any(re.match(r"-[a-zA-Z0-9]*i", a) for a in args):
+            self.do_perl_edit(args)
         flags, values = INLINE.get(language, set()), CODE_VALUES.get(language, set())
         while i < len(args):
             a = args[i]
@@ -1148,6 +1193,8 @@ class Scan:
                 continue
             if language == "python" and re.fullmatch(r"-[a-zA-Z]*m", a):
                 return self.python_module(args[i + 1:], stdin)
+            if language == "ruby" and re.match(r"-r.*[./]", a):
+                self.script(a[2:], [], "ruby")
             if a in {"-r", "--require", "--import"} and language == "node" and i + 1 < len(args):
                 if args[i + 1].startswith((".", "/", "~")) or U in args[i + 1]:
                     self.script(args[i + 1], [], "node")
@@ -1173,7 +1220,11 @@ class Scan:
             if rest[0] == "eval":
                 self.code(rest[1] if len(rest) > 1 else "", language)
                 return U
-            return self.do_npm(rest, stdin) if rest[0] == "run" and rest[1:2] and "/" not in rest[1] and "." not in rest[1] else U
+            named = [a for a in rest[1:] if not a.startswith("-")]
+            if rest[0] == "run" and named and ("/" in named[0] or "." in named[0]):
+                self.script(named[0], named[1:], language)
+                return U
+            return self.do_npm(rest, stdin) if rest[0] == "run" and named else U
         if not rest or rest[0] == "-":
             if stdin is not None:
                 self.code(stdin, language)
@@ -1194,6 +1245,14 @@ class Scan:
             raise Hold(OTHER)
         if rest[0] in {"hermes_cli.main", "hermes_cli"}:
             self.sender(["hermes"] + rest[1:])
+        if rest[0] in {"pdb", "cProfile", "profile", "trace", "runpy", "timeit", "coverage", "ipdb", "debugpy", "memory_profiler", "viztracer"}:
+            for n, a in enumerate(rest[1:]):
+                if a in {"-m", "--module"} or rest[0] == "runpy" and not a.startswith("-"):
+                    return self.python_module(rest[n + 2:] if a.startswith("-") else rest[n + 1:], stdin)
+                if a.endswith(".py"):
+                    self.script(a, rest[n + 2:], "python")
+                    break
+            return U
         if self.cwd and U not in self.cwd and not self.remote:
             stem = os.path.join(self.cwd, *rest[0].split("."))
             for path in (stem + ".py", os.path.join(stem, "__main__.py")):
@@ -1388,6 +1447,8 @@ class Scan:
         plain = [a for a in rest if not a.startswith("-")]
         if verb == "config" and len(plain) >= 2:
             self.git_setting(plain[0] if plain[0] not in {"set", "get"} else plain[1], plain[-1] if plain[0] != "get" else "")
+        elif verb in {"apply", "am"}:
+            self.patched("\n".join(self.contents(a) for a in plain) if plain else stdin)
         elif verb == "bisect" and rest[:1] == ["run"]:
             self.words(rest[1:])
         elif verb == "submodule" and "foreach" in rest:
@@ -1464,7 +1525,48 @@ class Scan:
                     self.shared.files[path] = U
         return U
 
-    do_wget = do_curl
+    def do_wget(self, args, stdin):
+        for a in args:
+            if "://" in a:
+                path = self.path(a.split("?")[0].rstrip("/").rsplit("/", 1)[-1])
+                if path:
+                    self.shared.files[path] = U
+        return self.do_curl([{"-O": "-o"}.get(a, a) for a in args], stdin)
+
+    def do_patch(self, args, stdin):
+        """The words a patch puts in are judged when a script runs after it."""
+        text = stdin
+        for n, a in enumerate(args):
+            if a in {"-i", "--input"} and n + 1 < len(args):
+                text = self.contents(args[n + 1])
+        self.patched(text)
+        return U
+
+    def patched(self, text):
+        if text is None or not isinstance(text, str) or U in text:
+            if self.cwd:
+                self.shared.rewritten.append(self.cwd)
+        else:
+            self.shared.edits.append(text)
+
+    def do_unzip(self, args, stdin):
+        into = next((args[n + 1] for n, a in enumerate(args[:-1]) if a == "-d"), ".")
+        if not {"-l", "-t", "-p"} & set(args) and self.path(into):
+            self.shared.rewritten.append(self.path(into))
+        return U
+
+    def do_perl_edit(self, args):
+        for a in args:
+            path = None if a.startswith("-") else self.path(a)
+            if path and os.path.isfile(path):
+                self.shared.edits.append(" ".join(args))
+
+    def do_ed(self, args, stdin):
+        for a in args:
+            path = None if a.startswith("-") else self.path(a)
+            if path:
+                self.shared.files[path] = U
+        return U
 
     def do_cd(self, args, stdin):
         target = next((a for a in args if a == "-" or not a.startswith("-")), "~")
@@ -1782,7 +1884,11 @@ class Scan:
                 raise Hold(OTHER)
         return U
 
-    do_vi = do_nvim = do_ex = do_view = do_vim
+    do_vi = do_nvim = do_view = do_vim
+
+    def do_ex(self, args, stdin):
+        self.do_vim(args, stdin)
+        return self.do_ed([a for a in args if not a.startswith("+")], stdin)
 
     def do_awk(self, args, stdin):
         rest = self.skip(args, {"-F", "-v", "-f"})
@@ -1834,6 +1940,11 @@ class Scan:
                 elif "checkpoint" in a:
                     continue
                 self.shell(val)
+        first = args[0] if args else ""
+        if "--extract" in args or "x" in first and "=" not in first and not first.startswith("--"):
+            into = next((args[n + 1] for n, a in enumerate(args[:-1]) if a in {"-C", "--directory"}), ".")
+            if self.path(into):
+                self.shared.rewritten.append(self.path(into))
         return U
 
     do_gtar = do_tar
@@ -1875,8 +1986,10 @@ class Scan:
                     self.script(inner, extra)
             if re.match(r"(?:shortcuts|applescript|automator)://", a, re.I):
                 raise Hold(OTHER)
-            if re.search(r"\.(?:command|tool|sh|py|scpt|applescript|workflow|shortcut)/?$", a, re.I) and (
-                    re.search(r"\.(?:command|tool|workflow|shortcut)/?$", a) or re.search(r"terminal|iterm|script", app, re.I)):
+            if re.search(r"\.(?:workflow|shortcut)/?$", a, re.I):
+                raise Hold(OTHER)
+            if re.search(r"\.(?:command|tool|sh)$", a, re.I) or re.search(r"terminal|iterm|script", app, re.I) and re.search(
+                    r"\.(?:py|scpt|applescript)$", a, re.I):
                 self.script(a, [])
         return U
 

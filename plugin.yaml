@@ -80,6 +80,10 @@ config_schema:
     type: list
     default: []
     description: "The owner's own channels (e.g. push, chat:<id>, a number). A send whose every executed recipient is on this list passes without an ask; the body is not inspected. Empty = none."
+  unread_programs:
+    type: str
+    default: "hold"
+    description: "What to do with program text or a script the gate can't read (a variable of unknown content, a download piped into a shell, a missing script). hold blocks it. log lets it run and writes it to the decision log; use that first to see what would be held. Text the gate can read and that sends is always held."
   check_scripts:
     type: bool
     default: true

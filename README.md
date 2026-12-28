@@ -279,6 +279,7 @@ approver_profile: default
 approval_ttl_hours: 24
 ask_command: ""
 owner_targets: []
+unread_programs: hold
 check_scripts: true
 pin_scripts: true
 trusted_scripts:
@@ -288,6 +289,9 @@ trusted_scripts:
 * `trusted_scripts` lists your own scripts that may send, with the SHA-256 of each
   (`shasum -a 256 <file>`). Only those exact bytes pass, and what they send is not checked. Update the
   hash when you edit the script.
+* `unread_programs: log` lets text the gate can't read run, and writes it to the decision log as
+  `unread_program`. In a week of our own agents' work about 1 terminal call in 100 was held for that reason
+  and was harmless, so start with `log`, look, then `hold`. A send the gate can see is held either way.
 * `check_scripts: false` stops reading script files. Use it only when the `terminal` tool runs in a
   container or on another machine, where the gate would look at the wrong disk. `pin_scripts: false`
   leaves out the hash check in front of the command.
