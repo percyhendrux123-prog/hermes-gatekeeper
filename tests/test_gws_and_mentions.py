@@ -1,4 +1,4 @@
-"""H86 named tests: gws gmail sends are seen; send words that are only data are not sends."""
+"""gws gmail sends are seen; send words that are only data are not sends."""
 import base64
 from email.message import EmailMessage
 import json
@@ -20,7 +20,7 @@ def raw_json(to="lead@example.com", cc="", body="Hello from the demo."):
 
 # ---- gate 1: gws gmail sends are recognized -------------------------------------------
 
-def test_h86_gws_users_messages_send_literal_json_is_inspected():
+def test_gws_users_messages_send_literal_json_is_inspected():
     from gatekeeper.classify import classify
     command = ("gws gmail users messages send --params '{\"userId\":\"me\"}' --json "
                + shlex.quote(raw_json(to="Lead <Lead@Example.com>", cc="b@example.net")))
@@ -35,7 +35,7 @@ def test_h86_gws_users_messages_send_literal_json_is_inspected():
      ["a@example.com", "b@example.com", "c@example.com"]),
     ("gws gmail +forward --message-id 1a2b --to a@example.com", ["a@example.com"]),
 ])
-def test_h86_gws_helper_sends_are_inspected(command, recipients):
+def test_gws_helper_sends_are_inspected(command, recipients):
     from gatekeeper.classify import classify
     assert [s.recipient for s in classify("terminal", {"command": command})] == recipients
 
@@ -54,7 +54,7 @@ def test_h86_gws_helper_sends_are_inspected(command, recipients):
     "bash -c \"gws gmail +send --to a@example.com --body hi\"",
     "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['gws','gmail','+send','--to','a@example.com','--body','x'])\nEOF",
 ])
-def test_h86_gws_sends_that_hide_recipient_or_body_fail_closed(command):
+def test_gws_sends_that_hide_recipient_or_body_fail_closed(command):
     from gatekeeper.classify import classify, Uninspectable
     with pytest.raises(Uninspectable):
         classify("terminal", {"command": command})
@@ -69,12 +69,12 @@ def test_h86_gws_sends_that_hide_recipient_or_body_fail_closed(command):
     "gws gmail users messages send --params '{\"userId\":\"me\"}' --upload a.eml --dry-run",
     "gws gmail users settings sendAs list --params '{\"userId\":\"me\"}'",
 ])
-def test_h86_gws_reads_dry_runs_and_drafts_are_not_sends(command):
+def test_gws_reads_dry_runs_and_drafts_are_not_sends(command):
     from gatekeeper.classify import classify
     assert classify("terminal", {"command": command}) == []
 
 
-def test_h86_gws_send_is_gated_by_suppression(service):
+def test_gws_send_is_gated_by_suppression(service):
     seed(service)
     with service.ledger.transaction() as db:
         service.ledger.optout(db, "lead@example.com")
@@ -83,7 +83,7 @@ def test_h86_gws_send_is_gated_by_suppression(service):
     assert result["action"] == "block" and "suppressed" in result["message"]
 
 
-def test_h86_gws_send_without_consent_blocks(service):
+def test_gws_send_without_consent_blocks(service):
     result = service.before("terminal", {"command": "gws gmail +send --to new@example.com --body 'Demo.'"},
                             tool_call_id="g2")
     assert result["action"] == "block" and "no_consent" in result["message"]
@@ -108,7 +108,7 @@ def test_h86_gws_send_without_consent_blocks(service):
     # the heredoc belongs to python3, not to the xargs earlier on the line
     "ssh mini 'f=$(grep -rl x s | xargs ls -t | head -1); python3 - \"$f\" <<EOF\nimport re\nre.findall(r\"imsg send\", t)\nEOF'",
 ])
-def test_h86_text_that_only_mentions_a_send_is_not_a_send(command):
+def test_text_that_only_mentions_a_send_is_not_a_send(command):
     from gatekeeper.classify import classify
     assert classify("terminal", {"command": command}) == []
 
@@ -127,7 +127,7 @@ def test_h86_text_that_only_mentions_a_send_is_not_a_send(command):
     "ssh mini 'python3 - <<EOF\nimport subprocess\nsubprocess.run([\"imsg\",\"send\",\"--to\",\"+1-555-0100\",\"--text\",\"hi\"])\nEOF'",
     "ssh mini 'cd /tmp; bash <<EOF\nimsg send --service sms --to +1-555-0100 --text hi\nEOF'",
 ])
-def test_h86_real_sends_in_any_position_still_fail_closed(command):
+def test_real_sends_in_any_position_still_fail_closed(command):
     from gatekeeper.classify import classify, Uninspectable
     with pytest.raises(Uninspectable):
         classify("terminal", {"command": command})

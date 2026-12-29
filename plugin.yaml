@@ -1,6 +1,6 @@
 name: hermes-gatekeeper
 title: Gatekeeper
-version: "0.1.0"
+version: "0.3.0"
 description: "Deterministic owner-configured policy gates for recognized outbound messaging tool calls; other send-looking tools require owner approval."
 author: Deploy Axiom
 license: MIT
@@ -56,3 +56,47 @@ config_schema:
     type: str
     default: "enforce"
     description: "enforce (default) returns block/approve directives. log evaluates every call the same way, writes the decision to the ledger and to shadow.jsonl in the plugin data dir, and lets the call proceed. Use log only to measure would-blocks before enforcing."
+  approvals_ledger:
+    type: str
+    default: ""
+    description: "Path of the approvals ledger the front-desk plugin writes (e.g. /path/to/approvals.jsonl). When set, a held send may run once if an ask of class send carrying its send_key has a signed approve verdict from approver_profile, or the owner's quoted answer. Empty = off; held sends stay blocked."
+  approvals_key:
+    type: str
+    default: ""
+    description: "Path of the ledger signing key front-desk writes (e.g. /path/to/approvals.key, 0600). Only verdict rows signed with it count; a missing or group/world-readable key means no approval counts."
+  approver_profile:
+    type: str
+    default: "default"
+    description: "The only profile whose ledger verdicts release a held send."
+  approval_ttl_hours:
+    type: int
+    default: 24
+    description: "An approval is usable for this many hours after the verdict (1-168), once."
+  ask_command:
+    type: str
+    default: ""
+    description: "Command the block message tells an agent to run to ask for approval, for profiles without the front-desk tools. Empty = the message names front_desk_escalate."
+  owner_targets:
+    type: list
+    default: []
+    description: "The owner's own channels (e.g. push, chat:<id>, a number). A send whose every executed recipient is on this list passes without an ask; the body is not inspected. Empty = none."
+  stop_list:
+    type: str
+    default: ""
+    description: "Path of one STOP list shared by every profile, the send door and your own sending scripts (make it with python3 -m gatekeeper.stoplist new <path>). A STOP Gatekeeper sees is saved in the profile, then added to it. When set, a send is held if anyone on it is a recipient, or if the list can't be read or added to; only owner_targets and trusted_scripts still go. Empty = this profile's own list only."
+  unread_programs:
+    type: str
+    default: "hold"
+    description: "What to do with program text or a script the gate can't read (a variable of unknown content, a download piped into a shell, a missing script). hold blocks it. log lets it run and writes it to the decision log; use that first to see what would be held. Text the gate can read and that sends is always held."
+  check_scripts:
+    type: bool
+    default: true
+    description: "Read the script files a command runs and judge their content. A script that can't be found or read is held. Turn off only when the terminal runs on another machine or in a container, where the gate can't see its files."
+  pin_scripts:
+    type: bool
+    default: true
+    description: "Put a hash check in front of a command that runs a script, so a file changed before the command starts does not run. A script that a step inside the same command can change is held."
+  trusted_scripts:
+    type: dict
+    default: {}
+    description: "Your own scripts that may send, as {absolute path: sha256}. Only those exact bytes pass, and nothing they send is checked. Every file such a script imports, sources or runs needs its own line; python3 -m gatekeeper.hashes <script> lists them."

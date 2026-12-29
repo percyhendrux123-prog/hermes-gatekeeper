@@ -113,7 +113,7 @@ Claude Code runs the hook on every `Bash`, file-edit and MCP tool call, and Gate
 
 **Not seen at all**
 
-- A script that sends from inside `python -c`, a Node file, `curl`, `osascript` or any other subprocess.
+- What an installed program does by itself, or a script that calls a messaging service's web address. Shell text and script files that `Bash` runs are read, and held when they send or can't be read. Claude Code has no run-time hash check here, so a file changed between the check and the run is not caught.
 - Browser or computer-use driving of a messaging app.
 - Built-in tools and any non-MCP tool. (`SendMessage` between agents in a team is not a message to a person and is left alone.)
 - `PowerShell` commands.
@@ -131,7 +131,7 @@ Where Claude Code can't do what the Hermes plugin does, or where I haven't check
 - **Subagents.** I did not test whether subagent tool calls reach the hook.
 - **Time.** Quiet hours are tested with an injected clock, not in a live run at night.
 - **Not an egress firewall or sandbox.** Same as the Hermes plugin.
-- **No parity claim.** The engine's 439 Hermes tests pass in the repo, and the engine files here are identical to that code. The Claude Code side is covered by the new tests listed below and one headless run, nothing more.
+- **No parity claim.** The engine's Hermes tests pass in the repo, and the engine files here are identical to that code. The Claude Code side is covered by the new tests listed below and one headless run, nothing more.
 - **Not on the plugin directory.** The plugin has command hooks and scripts, so it installs from GitHub.
 
 ## Try it with no install

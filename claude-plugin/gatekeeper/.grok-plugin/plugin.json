@@ -1,7 +1,7 @@
 {
   "name": "axiom-gatekeeper",
   "description": "Fail-closed consent and messaging checks for supported sends; holds are hard denials.",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "author": {
     "name": "Deploy Axiom"
   },

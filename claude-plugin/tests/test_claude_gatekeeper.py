@@ -479,7 +479,7 @@ class TestPackaging(unittest.TestCase):
         manifest = self.load(".claude-plugin", "plugin.json")
         self.assertEqual(manifest["name"], "axiom-gatekeeper")
         self.assertEqual(manifest["displayName"], "Gatekeeper")
-        self.assertEqual(manifest["version"], "0.1.0")
+        self.assertEqual(manifest["version"], "0.3.0")
         self.assertEqual(manifest["author"], {"name": "Deploy Axiom"})
         self.assertEqual(manifest["license"], "MIT")
         self.assertTrue(os.path.isfile(os.path.join(PLUGIN, ".claude-plugin", "icon.png")))

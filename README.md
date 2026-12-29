@@ -7,21 +7,27 @@
 - **What it does:** checks the outbound messages it recognizes against the owner's rules (consent, STOP, quiet hours, no double texts, approved wording) before they send. The agent drafts; Hermes, not this plugin, does any permitted send and owns the approval prompt.
 - **Why it matters:** a message to a person can't be taken back, so the rules run in code before the send instead of in the model's judgment.
 - **Install:** `hermes plugins install hermes-gatekeeper && hermes plugins enable hermes-gatekeeper` (official Hermes plugin catalog).
-- **Tests:** 439 pass with `pytest -q` (checked 2026-12-03 on Python 3.12). Not run against live messaging platforms.
+- **Tests:** `pytest -q -W error` runs in CI on Linux and macOS, Python 3.11 to 3.13. Not run against live messaging platforms.
 
 **Gatekeeper enforces rules the owner configures; not legal advice and not a compliance guarantee.**
 
 **Read "What it gates, and what it does not" before relying on it.** In a stock Hermes
 agent turn the model has no `send_message` tool, so the call this plugin practically
-sees is a literal `hermes send …` / `imsg send …` run through the `terminal` tool.
-Those are checked in full (suppression, consent, quiet hours, threading, wording).
+sees is a literal `hermes send …`, `imsg send …` or `gws gmail` send run through the
+`terminal` tool. Those are checked in full (suppression, consent, quiet hours, threading,
+wording).
 Other tools whose *names* look like a send (connector, MCP and plain tools, and a
 `cronjob_manage` create/update/run with a delivery target) are **not** checked for
-consent, STOP or quiet hours; they only require owner approval. Browser or
-computer-use driving of an app and scripts that send from inside `python -c` or
-`execute_code` are not seen at all.
+consent, STOP or quiet hours; they only require owner approval. Code a command runs is read
+first: shell wrapping, `python -c`, heredocs, variables, piped or encoded text, script files and
+`execute_code`. If it sends, or can't be read, the call is held. Browser or computer-use driving
+of an app is not seen at all.
 
-Version 0.1.0. Checked against Hermes v0.23.0 with the real plugin loader, hook
+**Reading text has a limit.** An agent that can run code as you, with your send login, can hide a
+send from any reader. The optional [send door](#the-send-door-when-the-agent-can-write-its-own-scripts)
+closes that: the login moves to another OS user.
+
+Version 0.3.0. Version 0.1.0 was checked against Hermes v0.23.0 with the real plugin loader, hook
 dispatcher and agent loop (scripted local model, stub send executables, invented
 contacts); it has not been run against live messaging platforms. The send-looking-tool
 escalation was tested with unit tests against synthetic hook contexts, not on a running
@@ -46,8 +52,8 @@ and the local-owner `/gatekeeper` command. It registers no model tools, middlewa
 transport, background job or core override.
 
 * **What a live agent turn actually reaches.** The model-callable tool that can
-  send is `terminal`: Gatekeeper inspects literal `hermes send` and `imsg send`
-  commands there (including calls to `terminal` made from inside `execute_code`
+  send is `terminal`: Gatekeeper inspects literal `hermes send`, `imsg send` and `gws gmail`
+  send commands there (including calls to `terminal` made from inside `execute_code`
   scripts, which Hermes also routes through the hooks). Hermes's `send_message` is
   **not currently registered** as a model-callable tool (see `toolsets.py` and the
   note at the top of `tools/send_message_tool.py` in Hermes). Gatekeeper still
@@ -98,9 +104,8 @@ transport, background job or core override.
   and neither does a `run` of an existing job (its stored delivery target is not in the
   call) or a `create` that omits `deliver` (the host then addresses the originating
   chat).
-* **Not reached at all:** browser/computer-use driving of a messaging app; a script
-  that sends from inside `execute_code`, `python -c` or any other subprocess (it is not
-  seen as a send); platform tools whose names do not match the vocabulary; and any tool
+* **Not reached at all:** browser/computer-use driving of a messaging app; what an installed
+  or compiled program does by itself; platform tools whose names do not match the vocabulary; and any tool
   with an unrelated name. Direct helper use by the CLI, cron, notifier or adapters is not
   a tool-hook call. Ordinary gateway replies and streaming are not gated. Under
   `--yolo`, `approvals.mode: off` and `hermes -z` the host auto-approves every `approve`
@@ -123,17 +128,46 @@ transport, background job or core override.
   pipelines and compound commands are blocked.
   Expansion-bearing characters (`$`, backticks, `*?[]{}~`) and raw newlines/continuations
   are conservatively blocked **even when quoted**, rather than approximating shell
-  expansion. `hermes send --list` remains read-only. Mentioning a recognized send
-  inside another command can also overblock.
+  expansion. `hermes send --list` remains read-only.
+* `gws gmail +send` and `+forward` are read from literal `--to`, `--cc`, `--bcc` and `--body`;
+  `gws gmail users messages send` from the To/Cc/Bcc headers and text inside a literal `--json`
+  body. Replies, draft sends and uploads hide the recipient or the text, so they are blocked.
+* **Running a send versus mentioning one.** `grep "imsg send" notes.md` or writing the words to a
+  file is not a send. A send inside `$(...)`, `xargs`, `env`, `ssh`, a loop, a heredoc to an
+  interpreter, or Python that starts a process is.
+* **Text handed to an interpreter.** For `sh -c`, `eval`, a pipe into a shell, `python -c`,
+  `osascript -e` and the like, Gatekeeper works out what will run: assignments, loops, functions,
+  heredocs, `printf`, `base64`, files written earlier in the same command, and variables set in an
+  earlier call. If it still can't tell (an unset variable, a download piped into a shell), the call is held.
+* **Programs that run other programs** are judged by what they run: `git -c core.pager=` and aliases,
+  `PAGER`, `man -P`, `less +!`, `awk system()`, `find -exec`, `xargs`, `at`, `crontab`, `entr`, `tmux`,
+  `socat`, `nc -e`, `open --args`, `tar`, `vim`, `make`, `npm run` and more. `shortcuts run`, Automator
+  and hooks from a custom git folder are held, because there is nothing to read.
+* **Script files** are opened read-only and judged by their content, up to 512 KB, and followed through
+  4 levels of scripts and 300 imported project files. A script that is missing, larger, has zero bytes in it, uses
+  more files than that, or is reached through a link out of its folder is held. So is a call that takes more than 8 seconds to read.
+  A script that passes is pinned: the command runs behind a `sha256sum` (or `shasum`) check, so a file
+  changed before the command starts does not run.
+* **A script that a step in the same command can change is held**, because that step runs after the check: an edit,
+  `git pull`, an unpacked archive, a program that writes files, also in a loop or in the background. Run that step first, on its own,
+  then the script. The gate can't see a different program that changes the file while the command is running, or
+  code that hides which file it writes. The send door covers both.
+* Files on another machine or in a container can't be read; `ssh`
+  commands are judged by their text only.
+* **Your own sending scripts** need a line in `trusted_scripts`, or they are held. A script that only
+  reaches a channel on `owner_targets` passes.
+* **Other tools that run code:** `execute_code`, text typed into a running program with `process_manage`,
+  and a script given to `cronjob_manage` get the same check.
 * Deferred `tool_call` / `multi_tool_use.parallel` batches are recursively checked;
   the strictest decision wins. Malformed/oversized/deep batches block. Leaves are
   checked again; the outer batch does not create duplicate send reservations.
   Only `send_message` and `terminal` leaves are parsed by the batch check itself. A
   send-looking leaf such as `connectors__gmail__send_email` is escalated when Hermes
   dispatches it, because every batched call fires its own `pre_tool_call`.
-* This is **not an egress firewall or an OS sandbox**. `curl`, `osascript`, custom
-  scripts, encoded/dynamically constructed sends, renamed tools, direct Python
-  calls and arbitrary connector tools are out of scope. Other hooks/middleware
+* This is **not an egress firewall or an OS sandbox**. A script that talks to a messaging
+  service's own web address (`curl`, `requests`), renamed tools and arbitrary connector tools are
+  out of scope, and a command built to hide can still fool a reader. The send door is the answer to
+  that. Other hooks/middleware
   can rewrite arguments later; Gatekeeper cannot guarantee the final delivered
   payload in that composition. Local code/config/database edits can defeat it, and
   sessions started with `--safe-mode`/`--ignore-user-config` load no plugin hooks.
@@ -145,7 +179,8 @@ Phone-format spaces/parentheses/hyphens after `+` normalize for record matching.
 Consent and thread history match identities as exact, case-sensitive strings;
 suppression matches case-insensitively, so a case variant of an opted-out address
 is still suppressed. There is no address-book,
-account, alias or group-membership lookup. Suppressing a person's user ID does not
+account or group-membership lookup. A STOP is kept under a number or email, so an approved terminal send to
+a handle (`@name`, a chat id) stays blocked until you link the handle to a person once. Suppressing a person's user ID does not
 prove every alternate DM chat/group/address for them is suppressed; record each
 known identity. `require_consent: true` blocks unrecorded alternate addresses.
 
@@ -153,7 +188,7 @@ known identity. `require_consent: true` blocks unrecorded alternate addresses.
 
 | Rule | Result |
 |---|---|
-| Suppressed recipient | **block**, always; approval or new consent cannot override |
+| Suppressed recipient, however the number is written, or anyone in a chat the send names | **block**, always; approval or new consent cannot override |
 | Missing consent for this channel | **block** by default |
 | Outside known recipient-local permitted hours | **block** |
 | Unknown/missing/invalid recipient timezone | **approve**; never infer location |
@@ -162,6 +197,11 @@ known identity. `require_consent: true` blocks unrecorded alternate addresses.
 | Not an exact owner-filled approved template | **approve** |
 | Send-looking tool Gatekeeper cannot parse (connector, MCP, plain name, cron delivery) | **approve**; consent, STOP and quiet hours are *not* checked |
 | Every applicable rule passes | no Gatekeeper veto; other Hermes guards still apply |
+| A send to a channel on `owner_targets`, and nobody else | passes; the text is not inspected |
+| A blocked send with a signed approval for that exact command, read by the approver | passes **once** across all profiles; never past a STOP, never after a missed STOP |
+| An approved send to a handle nobody linked to a person | **block** (`unmatched_recipient`) |
+| Program text or a script that sends, or that can't be read | **block** (`unread_program`); no approval releases it |
+| The shared STOP list can't be read or added to | **block** (`stop_list_unreadable`); no approval releases it |
 | Invalid settings, unreadable/corrupt storage, log failure or evaluation error | **block** recognized sends |
 
 `block` outranks `approve`. The default permitted window is **08:00 inclusive to
@@ -201,6 +241,8 @@ not agent-callable tools. All examples below are invented demo data.
 /gatekeeper consent +1-555-0101 sms synthetic-form 2026-01-01 America/Chicago TEST
 /gatekeeper consent demo@example.com email synthetic-form 2026-01-01 unknown
 /gatekeeper revoke +1-555-0101 sms
+/gatekeeper link @demo_handle +1-555-0101
+/gatekeeper link telegram:-1001234 nobody
 /gatekeeper variables +1-555-0101 sms '{"topic":"TEST"}'
 /gatekeeper reply +1-555-0101 sms
 /gatekeeper reply 15550101 telegram 42
@@ -210,6 +252,9 @@ Consent stores recipient hash, channel, source, date, timezone and optional regi
 `unknown` explicitly records no timezone. `revoke` retains location/variable metadata
 but removes consent. New consent never removes suppression. V1 deliberately has
 **no unsuppress command and no approval override** for an optout.
+
+`link` says whose handle that is. A STOP on that number or email then covers the handle too, whichever
+came first. `nobody` means you checked it: your own group, a bot, a channel. One link covers a group's topics.
 
 `reply` is the owner's attestation that a reply was actually observed in that
 recipient/channel/thread. It also settles that thread's uncertain pending sends;
@@ -234,7 +279,56 @@ stop_keywords: [STOP, STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT]
 escalate_unrecognized_sends: true
 extra_send_tool_patterns: ["mcp__acme__*push*"]
 allow_tools: ["connectors__gmail__send_email"]
+mode: enforce
+approvals_ledger: ""
+approvals_key: ""
+approver_profile: default
+approval_ttl_hours: 24
+ask_command: ""
+owner_targets: []
+stop_list: ""
+unread_programs: hold
+check_scripts: true
+pin_scripts: true
+trusted_scripts:
+  /Users/me/bin/send-report.sh: 5e88...64 hex characters...
 ```
+
+* `trusted_scripts` lists your own scripts that may send, with the SHA-256 of each
+  (`shasum -a 256 <file>`). Only those exact bytes pass, and what they send is not checked. Update the
+  hash when you edit the script. Every project file it imports, sources or runs needs its own line, or the script is held.
+  From the plugin's folder, `python3 -m gatekeeper.hashes <script>` prints all of them. Don't list a script that runs
+  whatever it is given, and note that installed packages it imports are not checked.
+* `stop_list` is one STOP list for everything that sends. Without it, each profile keeps its own, and a
+  script that sends by itself reads none. Make it once, set the path in every profile, and have your own scripts ask
+  it before they send. The commands run from the plugin's folder:
+
+  ```sh
+  cd ~/.hermes/plugins/hermes-gatekeeper
+  python3 -m gatekeeper.stoplist new ~/.hermes/stop-list.jsonl
+  python3 -m gatekeeper.stoplist export ~/.hermes/stop-list.jsonl <data.db of each profile>
+  python3 -m gatekeeper.stoplist check ~/.hermes/stop-list.jsonl +1-202-555-0100   # or chat-id:72
+  ```
+
+  `check` exits 0 and prints `ok` only when it is sure: a whole number, an email, or a chat whose every member it can
+  name, and no STOP. It exits 3 for a STOP and 2 when it can't tell (a name, a handle, a WhatsApp address, two people in
+  one argument, a damaged list). Send only at 0. A Telegram id is 3 or 2, never 0. The list holds hashes, no names or numbers.
+  A profile saves a STOP in its own record first. If the list can't be read or added to, Gatekeeper holds every send it
+  checks and says so, and adds the STOP as soon as it can. Sends to `owner_targets` and from `trusted_scripts` still go.
+* `unread_programs: log` lets text the gate can't read run, and writes it to the decision log as
+  `unread_program`. In four days of our own agents' work about 1 terminal call in 20 would have been held for that reason,
+  mostly edit-a-script-then-run-it in one command, so start with `log`, look, then `hold`. The agent gets past it by running the two
+  steps as two calls. A send the gate can see is held either way.
+* `check_scripts: false` stops reading script files. Use it only when the `terminal` tool runs in a
+  container or on another machine, where the gate would look at the wrong disk. `pin_scripts: false`
+  leaves out the hash check in front of the command.
+
+* `mode: log` checks every call the same way, writes what it would have done to the log and to
+  `shadow.jsonl`, and lets every call through, STOP included. Use it only to measure.
+* `owner_targets` (default empty) lists your own channels, for example `chat:12` or your number. A
+  plain send whose every recipient is on the list passes without consent, quiet hours or wording
+  checks. The list covers one simple command, with no variables or chained commands.
+* The approval settings are explained next.
 
 * `escalate_unrecognized_sends` (default `true`) turns the send-looking-name approval
   and the `cronjob_manage` delivery approval on or off together. Turning it off removes
@@ -251,6 +345,40 @@ allow_tools: ["connectors__gmail__send_email"]
   entry) make the whole settings block invalid: recognized sends are blocked until it is
   fixed, and the name-based escalation keeps running on its defaults.
 
+#### Letting one blocked send through
+
+Off unless you set both `approvals_ledger` and `approvals_key`. The
+[front-desk](https://github.com/percyhendrux123-prog/hermes-front-desk) plugin writes both files.
+
+1. The block message gives the agent a `send_key`. It is a hash of the exact command, its working
+   directory and the bytes of every body file it names.
+2. The agent asks for approval with that key. The profile named in `approver_profile` approves or
+   refuses, or passes the question to you.
+3. An approval counts only if its row is signed with the key file (your own answer has to be a line that names the ask, `yes ASK-1a2b3c4d`), names this `send_key`, says the
+   approver was shown this exact command and these exact message files, is at
+   most `approval_ttl_hours` old and has not been used by any profile. Then the identical command runs once.
+   The send has to be the whole command: no `cd ... &&`, loop, pipe or batch with it.
+   A signed no is final, also after a yes.
+
+A **standing approval** lets one kind of send through without a new question each time. It counts only while your own signed
+yes to that exact rule is in the ledger, you haven't taken it back with `no ASK-...`, its end date hasn't passed, the rule's hours are open
+at the moment the send goes (by this computer's clock), and the command is the rule's word for word. Only a `<file>` or `<text>` word may
+differ. Once let through it can wait a day at most, whatever `approval_ttl_hours` says. Front-desk checks how often it may be used and which
+folder its files come from. STOP still beats it.
+
+The approver cannot approve its own ask; the one exception is an ask filed by a kanban worker
+that front-desk marked `self_approved`. A send with a variable, a pipe, a relative path or any other
+part Gatekeeper cannot pin down can't be approved, and neither can one that names no recipient (a Gmail
+reply, a saved draft, a send to a default channel).
+STOP is checked again before release, on every number and address in the command and its body files.
+For a chat (`imsg --chat-id`, `--chat-guid`, `--chat-identifier`) that means reading who is in it from the
+Messages database; if one member can't be named by number or email, the send stays blocked. A message file has to be inside double
+quotes, `"$(cat /abs/file)"`, and can't start with `-`. A file with `MEDIA:` in it is refused, because that line attaches another file. Anyone who can read the key file can sign an approval, so keep it
+0600 and away from agents; Gatekeeper refuses a key that others can read.
+
+`ask_command` replaces the tool name in the block message with a command of your own, for profiles
+that don't load front-desk.
+
 Template variables come **only** from local-owner recipient records, never tool
 arguments/model-provided fill values. `$topic` and `${topic}` are simple string
 substitutions; `$$` means a literal dollar sign. No Python expressions, attribute
@@ -260,6 +388,45 @@ requires approval. `min_gap_seconds` defaults to 0 and adds an optional gap of u
 2,678,400 seconds; it never expires an unanswered-thread hold. Setting
 `require_consent: false` disables only the consent check—not suppression, quiet
 hours, threading or wording. It is an explicit reduction in protection.
+
+## The send door: when the agent can write its own scripts
+
+Everything above reads what the agent is about to run. The door takes away what a hidden send needs.
+A second OS user owns the send program's login, the STOP list, the waiting asks, the signing key and
+the receipts. The agent's user gets one socket: send this exact text to this exact person.
+
+```text
+agent user (Hermes, its tools, its scripts) ─ socket ─ door user ─ STOP, your yes, quiet hours ─ send login
+```
+
+- **Nothing goes without your yes** to that exact text, person and channel. It is good for one send
+  within a day. Change a letter and the door asks again.
+- **The agent never sees your yes.** It is told "waiting". The question, with a one-time code, goes to you
+  through your own `notify` command. You answer as the door's user, or through `replies`, a command that reads
+  a channel only the door can see. Never answer in your agent's chat.
+- **STOP is absolute** and is checked again at the moment of sending. The agent may add a STOP. Nothing on the
+  socket can remove one.
+- **At most once.** The yes is used up on disk before the send program starts. A crash can lose a message,
+  never repeat one. Every step is a signed receipt chained to the one before
+  (`receipts` checks the chain). If the receipt can't be written, nothing is sent.
+- Text with hidden or direction-changing characters is refused, so what you read is what goes out.
+
+[`tests/two_users/linux.sh`](tests/two_users/linux.sh) runs in CI with two real users in a container and a
+made-up send program. Sixteen ways to hide a send all work when the agent has the login, and none work with the door.
+Then it goes for the door itself: its files, memory, socket, code and user. Setup is in the
+docstring of [`send_door/door.py`](send_door/door.py).
+
+What holds is the operating system, so the split has to be real. The agent's user must not be root, have `sudo`
+without a password, control a root Docker daemon, or hold any other login that can send.
+
+**Where it can't run yet**
+
+- **Messages on a Mac.** Apple ties sending to the user signed in at the screen and to that app's permissions. The
+  door's user would need its own signed-in desktop session with its own Messages account. We have not tested
+  that. A gateway that sends with a token or key fits today.
+- **It has not been run with a real send program**, only made-up ones.
+- It is separate from the Hermes plugin, which doesn't start it. Its STOP list is its own. Set `stop_list` in both
+  and the door also honours every STOP Gatekeeper sees.
 
 ## STOP and inbound visibility
 
@@ -290,7 +457,7 @@ active-profile data directory; Gatekeeper does not reconstruct home from raw
 `HERMES_HOME`, read credential/config files or import `hermes_cli` internals.
 It creates `data.db` there with owner-only permissions (directory 0700, file 0600),
 using SQLite transactions and explicitly closed connections. Permission/storage
-errors fail closed. Linux/macOS only; no cross-profile/shared-ledger override.
+errors fail closed. Linux/macOS only.
 
 Each gated decision records UTC epoch time, channel, SHA-256 recipient/thread IDs,
 message SHA-256, stable rule and outcome. Uninspectable calls use an unresolved
@@ -318,13 +485,22 @@ observation failure, repair/reload is required. Normal expected rejections do no
 poison service health. Decision outcomes are policy decisions, not delivery receipts
 or proof that a human approved.
 
-**No network calls, subprocesses, model calls, telemetry, credential reads, external
-file scans or background jobs are made by the plugin itself.** It reads only its
-settings via `ctx`, hook arguments/results/inbound snapshots in memory, and its own
-persistent data. Error messages/log lines never echo tool arguments or exception
+**No network calls, subprocesses, model calls, telemetry or background jobs are made by the
+plugin itself.** It reads its settings via `ctx`, hook arguments/results/inbound snapshots in
+memory, and its own persistent data. It also reads, in memory only, the script files, imported project
+files, makefiles, `package.json` and piped files a command would run, which can include a settings file that a
+command sources. Their content is never stored or logged. It remembers each session's folder and plain variables in memory.
+It changes one thing about a call: the hash check in front of a command that runs a script. With the approval settings on it also reads the approvals
+ledger, the signing key (never logged), the body files a command names (up to 4 MB each), and, for
+`--chat-id` only, the member list of that chat in `~/Library/Messages/chat.db` (or
+`GATEKEEPER_CHAT_DB`), read-only. Message text in that database is never read. Error messages/log lines never echo tool arguments or exception
 text. It cannot repair a host that fails to load/register the plugin, intercept
 unseen execution paths, or guarantee an audit write when storage itself is broken;
 recognized sends are blocked in the latter case.
+
+## Security
+
+Report a way past a rule privately: see [SECURITY.md](SECURITY.md).
 
 ## Contributor workflow (local checkout, not the catalog install path)
 
